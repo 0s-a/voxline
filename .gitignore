@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+*.wav
+*.ogg
+*.log
+Calls/
+.DS_Store

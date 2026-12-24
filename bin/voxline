@@ -1,0 +1,1280 @@
+#!/usr/bin/env python3
+"""
+voxline v4: Broadcast-Grade Terminal Audio Console for Bluetooth Calls
+- Fits standard 80x24 terminals natively (scales cleanly up to 104+ columns)
+- Non-blocking architecture: background DSP write queue, status poller & ffmpeg merge
+- Zoned VU meters (green/yellow/red) with ballistic smoothing, peak-hold & clip latch
+- Dual 16x8 shaded pixel-art avatars with 3-tier lip-sync, eye-blink & mute overlay
+- Live Signal Chain strip (MIC -> RNNOISE -> PITCH -> COMP -> RADIO -> REVERB -> BT)
+- Instant [Space] Mute (safely restored on exit), [z] Reset, [?] Help overlay
+- 12 studio voice presets (1-9, 0, [ / ]), independent FX toggles & dual-track recording
+"""
+
+import curses
+from collections import deque
+import math
+import os
+import queue
+import re
+import signal
+import struct
+import subprocess
+import threading
+import time
+from datetime import datetime
+
+DEFAULT_PHONE_MAC = os.environ.get("PHONE_MAC", "").strip().upper()
+EE_IN = "/com/github/wwmm/easyeffects/streaminputs"
+
+# (name, subtitle, pitch, gain, default_reverb_idx, default_radio, avatar_style)
+MODES = [
+    ("sub",         "Sub-Bass Titan",   -12.0, 3.0, 3, False, "monster"),
+    ("monster",     "Dark Horror",       -9.0, 3.0, 2, False, "monster"),
+    ("boss",        "Cinema Deep",       -6.0, 2.0, 1, False, "boss"),
+    ("heavy",       "Rough Low",         -4.0, 2.0, 0, False, "boss"),
+    ("deep",        "Radio Host",        -2.5, 2.0, 0, False, "cool"),
+    ("light-lo",    "Light Mask Down",   -1.0, 1.5, 0, False, "cool"),
+    ("clean",       "Natural Dry",        0.0, 0.0, 0, False, "normal"),
+    ("light-hi",    "Light Mask Up",      1.5, 1.5, 0, False, "normal"),
+    ("disguise",    "Clean Disguise",     3.5, 2.0, 0, False, "cool"),
+    ("soft",        "Young / Light",      5.5, 2.5, 0, False, "high"),
+    ("chipmunk",    "Cartoon High",       8.0, 2.5, 0, False, "high"),
+    ("helium",      "Ultra Helium",      11.0, 3.0, 0, False, "high"),
+]
+
+REVERBS = [
+    ("OFF",  None,     0.0,   0.0),
+    ("ROOM", "Small",  0.8, -16.0),
+    ("HALL", "Medium", 1.4, -12.0),
+    ("CAVE", "Large",  2.4,  -8.0),
+]
+
+QUICK_KEYS = {
+    "1": 2,   # boss
+    "2": 4,   # deep
+    "3": 8,   # disguise
+    "4": 9,   # soft
+    "5": 1,   # monster
+    "6": 0,   # sub
+    "7": 6,   # clean
+    "8": 3,   # heavy
+    "9": 10,  # chipmunk
+    "0": 11,  # helium
+}
+
+INV_QUICK = {v: k for k, v in QUICK_KEYS.items()}
+
+
+def run_quiet(cmd, timeout=3.0):
+    try:
+        return subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=timeout
+        )
+    except Exception:
+        return None
+
+
+def detect_bt_device():
+    """Detect connected Bluetooth phone card & friendly name, with fallback."""
+    res = run_quiet(["pactl", "list", "cards", "short"], timeout=2.0)
+    mac = DEFAULT_PHONE_MAC
+    connected = False
+    if res and res.returncode == 0:
+        for line in res.stdout.splitlines():
+            m = re.search(r"bluez_card\.([0-9A-Fa-f_]{17})", line)
+            if m:
+                mac = m.group(1).replace("_", ":").upper()
+                connected = True
+                break
+    name = mac[-5:] if mac else "PHONE"
+    if connected:
+        info = run_quiet(["bluetoothctl", "info", mac], timeout=1.5)
+        if info and info.returncode == 0:
+            for line in info.stdout.splitlines():
+                line = line.strip()
+                if line.startswith("Alias:"):
+                    alias = line.split(":", 1)[1].strip()
+                    if alias:
+                        name = alias[:14]
+                    break
+    return mac, name, connected
+
+
+def pixel_avatar(style, talk_tier=0, radio=False, blink=False, muted=False, frame=0, caller=False):
+    """
+    Return 8 lines of symmetric shaded Unicode pixel art (STRICT exact width: 16 chars).
+    talk_tier: 0 = closed, 1 = mid, 2 = loud open
+    """
+    if muted:
+        return [
+            "    ▄▄▄▄▄▄▄▄    ",
+            "   ██████████   ",
+            "  █▓▓ ▄▄▄▄ ▓▓█  ",
+            "  █▓ ╳    ╳ ▓█  ",
+            "  █▓   ──   ▓█  ",
+            "   █  ╳╳╳╳  █   ",
+            "    ▀██████▀    ",
+            "  ▄██████████▄  ",
+        ]
+
+    if radio:
+        wave = ["·", "≈", "≋", "≈"][(frame // 3) % 4]
+        mouth = (
+            "   █ ▀████▀ █   " if talk_tier >= 2
+            else "   █ ▄▀▀▀▀▄ █   " if talk_tier == 1
+            else "   █  ▀▀▀▀  █   "
+        )
+        return [
+            f"     {wave} ▲  │ {wave}   ",
+            "    ▄▄███▄┴▄    ",
+            "   ██████████   ",
+            "   █ ──  ── █   " if blink else "   █ ■■  ■■ █   ",
+            "   █  ▄▄▄▄  █   ",
+            mouth,
+            "    ▀▀▀▀▀▀▀▀    ",
+            "   ▄████████▄   ",
+        ]
+
+    if style == "monster":
+        eyes = "  ██ ▄▄  ▄▄ ██  " if blink else "  ██ ▀█  █▀ ██  "
+        mouth = (
+            "  █▀█▀█▀█▀█▀█▀  " if talk_tier >= 2
+            else "  █▄▀█▀██▀█▀▄█  " if talk_tier == 1
+            else "  █▄▀▀▀▀▀▀▀▀▄█  "
+        )
+        return [
+            "  ▄▀  ▄▄▄▄  ▀▄  ",
+            "  ████████████  ",
+            eyes,
+            "  ██ ▓▓  ▓▓ ██  ",
+            "  ██   ▀▀   ██  ",
+            mouth,
+            "   ▀████████▀   ",
+            "  ▄██████████▄  ",
+        ]
+
+    if style == "boss":
+        eyes = "  █ ──    ── █  " if blink else "  █ ▀▀    ▀▀ █  "
+        mouth = (
+            "   █ ▄████▄ █   " if talk_tier >= 2
+            else "   █  ▄▀▀▄  █   " if talk_tier == 1
+            else "   █  ▀▀▀▀  █   "
+        )
+        return [
+            "    ▄▄▄▄▄▄▄▄    ",
+            "   ██████████   ",
+            "  █▓▓▓▓▓▓▓▓▓▓█  ",
+            eyes,
+            "  ██   ▄▄   ██  ",
+            mouth,
+            "    ▀██████▀    ",
+            "  ▄██████████▄  ",
+        ]
+
+    if style == "high":
+        eyes = "   ██ ──  ──██  " if blink else "   ██ ●  ● ██   "
+        mouth = (
+            "   █  ▄██▄  █   " if talk_tier >= 2
+            else "   █  ▄▀▀▄  █   " if talk_tier == 1
+            else "   █   ▀▀   █   "
+        )
+        return [
+            "     ▄▄▄▄▄▄     ",
+            "    ████████    ",
+            eyes,
+            "   ██      ██   ",
+            "   ██  ──  ██   ",
+            mouth,
+            "    ▀▀████▀▀    ",
+            "   ▄████████▄   ",
+        ]
+
+    if style == "cool":
+        eyes = "  █ ── ▄▄ ── █  " if blink else "  █ ▄  ▄▄  ▄ █  "
+        mouth = (
+            "   █ ▄████▄ █   " if talk_tier >= 2
+            else "   █  ▄▀▀▄  █   " if talk_tier == 1
+            else "   █  ▀▀▀▀  █   "
+        )
+        return [
+            "    ▄▄▄▄▄▄▄▄    ",
+            "   ██████████   ",
+            "  █▀▀▀████▀▀▀█  ",
+            eyes,
+            "  █    ▀▀    █  ",
+            mouth,
+            "    ▀▀████▀▀    ",
+            "  ▄██████████▄  ",
+        ]
+
+    # Default / caller avatar (subtle headset on caller)
+    if caller:
+        eyes = "  █▓ ──  ── ▓█  " if blink else "  █▓ ██  ██ ▓█  "
+        mouth = (
+            "  ▄█ ▄████▄ █   " if talk_tier >= 2
+            else "  ▄█  ▄▀▀▄  █   " if talk_tier == 1
+            else "  ▄█  ▀▀▀▀  █   "
+        )
+        return [
+            "   ▄▀▀▀▀▀▀▀▀▄   ",
+            "  ▄██████████▄  ",
+            "  █▓ ▄▄  ▄▄ ▓█  ",
+            eyes,
+            "  █▓        ▓█  ",
+            mouth,
+            "   ▀▀██████▀▀   ",
+            "  ▄██████████▄  ",
+        ]
+
+    eyes = "  ██ ──  ── ██  " if blink else "  ██ ██  ██ ██  "
+    mouth = (
+        "   █ ▄████▄ █   " if talk_tier >= 2
+        else "   █  ▄▀▀▄  █   " if talk_tier == 1
+        else "   █  ▀▀▀▀  █   "
+    )
+    return [
+        "    ▄▄▄▄▄▄▄▄    ",
+        "   ██████████   ",
+        "  ██ ▄▄  ▄▄ ██  ",
+        eyes,
+        "  ██        ██  ",
+        mouth,
+        "    ▀▀████▀▀    ",
+        "  ▄██████████▄  ",
+    ]
+
+
+class DspWorker:
+    """Coalescing background worker for non-blocking dconf writes to EasyEffects."""
+
+    def __init__(self):
+        self._q = queue.Queue()
+        self._lock = threading.Lock()
+        self._pending = {}
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def write(self, key, value):
+        with self._lock:
+            self._pending[key] = str(value)
+        self._q.put(key)
+
+    def write_many(self, pairs):
+        with self._lock:
+            for k, v in pairs:
+                self._pending[k] = str(v)
+        self._q.put("__batch__")
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                self._q.get(timeout=0.15)
+            except queue.Empty:
+                continue
+            # Drain queued signals to coalesce rapid slider adjustments
+            while True:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
+            with self._lock:
+                batch = list(self._pending.items())
+                self._pending.clear()
+            for key, val in batch:
+                if self._stop.is_set():
+                    break
+                run_quiet(["dconf", "write", f"{EE_IN}/{key}", val], timeout=1.5)
+
+    def stop(self):
+        self._stop.set()
+
+
+class LevelMeter:
+    """Background RMS meter with ballistic smoothing, peak-hold & clip latch."""
+
+    def __init__(self, target):
+        self.target = target
+        self._lock = threading.Lock()
+        self.raw_level = 0.0
+        self.level = 0.0
+        self.peak = 0.0
+        self.peak_time = 0.0
+        self.db = -60.0
+        self.clip_until = 0.0
+        self._stop = False
+        self._thread = None
+        self._proc = None
+
+    def set_target(self, target):
+        if target != self.target:
+            was_running = bool(self._thread and self._thread.is_alive())
+            self.stop()
+            self.target = target
+            if was_running:
+                self.start()
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop = True
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+        self._proc = None
+        with self._lock:
+            self.raw_level = 0.0
+            self.level = 0.0
+            self.peak = 0.0
+            self.db = -60.0
+            self.clip_until = 0.0
+
+    def sample(self):
+        """Return smoothed (level, peak, db, clipping) for UI frame."""
+        now = time.time()
+        with self._lock:
+            target = self.raw_level
+            # Fast attack, smooth exponential release
+            if target > self.level:
+                self.level = self.level * 0.30 + target * 0.70
+            else:
+                self.level = max(target, self.level * 0.80)
+            # Peak hold with 0.9s hang then gentle fall
+            if self.level >= self.peak:
+                self.peak = self.level
+                self.peak_time = now
+            elif now - self.peak_time > 0.9:
+                self.peak = max(self.level, self.peak - 0.035)
+            return self.level, self.peak, self.db, (now < self.clip_until)
+
+    def _run(self):
+        chunk = 1024 * 2  # ~64ms @ 16kHz s16 mono for snappy lip-sync
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    "pw-cat", "--record", "--raw",
+                    "--target", self.target,
+                    "--channels=1", "--rate=16000", "--format=s16", "-",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            return
+
+        while not self._stop and self._proc and self._proc.stdout:
+            data = self._proc.stdout.read(chunk)
+            if not data or len(data) < 2:
+                break
+            count = len(data) // 2
+            samples = struct.unpack("<" + "h" * count, data[: count * 2])
+            if not samples:
+                continue
+            rms = math.sqrt(sum(x * x for x in samples) / count)
+            peak_val = max(abs(x) for x in samples)
+            db = max(-60.0, 20.0 * math.log10(rms / 32767.0)) if rms > 1.0 else -60.0
+            lvl = max(0.0, min(1.0, (db + 50.0) / 47.0))
+            with self._lock:
+                self.db = db
+                self.raw_level = lvl
+                if peak_val >= 31800:
+                    self.clip_until = time.time() + 1.2
+
+        with self._lock:
+            self.raw_level = 0.0
+            self.db = -60.0
+
+
+def dconf_read(key, default=""):
+    res = run_quiet(["dconf", "read", f"{EE_IN}/{key}"], timeout=1.5)
+    if res and res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip().strip("'")
+    return default
+
+
+class VoiceController:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.dsp = DspWorker()
+        self.mode_idx = 2  # boss
+        self.pitch = -6.0
+        self.output_gain = 2.0
+        self.reverb_idx = 1  # ROOM
+        self.radio = False
+        self.denoise = False
+        self.muted = False
+        self._was_muted_on_start = False
+
+        self.phone_mac = DEFAULT_PHONE_MAC
+        self.phone_name = "PHONE"
+        self.phone_connected = False
+        self.connecting = False
+        self.merging = False
+        self.call_active = False
+        self.call_start = None
+        self.rec_start = None
+
+        self.monitor_proc = None
+        self.rec_me_proc = None
+        self.rec_caller_proc = None
+        self.rec_stamp = None
+
+        self.msg_level = "INFO"  # INFO | OK | WARN | ERR
+        self.last_msg = "Console ready — press [?] for full shortcut guide."
+        self.msg_time = datetime.now().strftime("%H:%M:%S")
+
+        self.frame = 0
+        self.show_help = False
+        self.me_hist = deque([0.0] * 64, maxlen=64)
+        self.cal_hist = deque([0.0] * 64, maxlen=64)
+        self._stop_poll = threading.Event()
+        self._poll_thread = None
+
+        self.me_meter = LevelMeter("easyeffects_source")
+        self.caller_meter = LevelMeter(self._bluez_in())
+        self._load_current_state()
+
+    def _card(self):
+        return f"bluez_card.{self.phone_mac.replace(':', '_')}"
+
+    def _bluez_out(self):
+        return f"bluez_output.{self.phone_mac.replace(':', '_')}.1"
+
+    def _bluez_in(self):
+        return f"bluez_input.{self.phone_mac.replace(':', '_')}.0"
+
+    def set_msg(self, text, level="INFO"):
+        with self._lock:
+            self.last_msg = text
+            self.msg_level = level
+            self.msg_time = datetime.now().strftime("%H:%M:%S")
+
+    def get_msg(self):
+        with self._lock:
+            return self.msg_time, self.msg_level, self.last_msg
+
+    def _load_current_state(self):
+        try:
+            self.pitch = float(dconf_read("pitch/0/semitones", "-6.0"))
+        except ValueError:
+            self.pitch = -6.0
+        try:
+            self.output_gain = float(dconf_read("pitch/0/output-gain", "2.0"))
+        except ValueError:
+            self.output_gain = 2.0
+        plugins = dconf_read("plugins", "")
+        self.denoise = "rnnoise#0" in plugins
+        self.radio = "filter#0" in plugins
+        res = run_quiet(["pactl", "get-source-mute", "easyeffects_source"], timeout=1.5)
+        if res and res.returncode == 0 and "yes" in res.stdout.lower():
+            self.muted = True
+            self._was_muted_on_start = True
+
+    def _mode(self):
+        return MODES[self.mode_idx]
+
+    def _plugin_list(self):
+        plugins = []
+        if self.denoise:
+            plugins.append("rnnoise#0")
+        if abs(self.pitch) > 0.01 or self._mode()[0] != "clean":
+            plugins.append("pitch#0")
+        if self.radio:
+            plugins.append("filter#0")
+        plugins.append("compressor#0")
+        if self.reverb_idx > 0:
+            plugins.append("reverb#0")
+        return plugins
+
+    def _sync_plugins(self):
+        plugins = self._plugin_list()
+        self.dsp.write("plugins", "[" + ", ".join(f"'{p}'" for p in plugins) + "]")
+
+    def ensure_audio_ready(self):
+        run_quiet(["amixer", "-c", "0", "sset", "Internal Mic Boost", "1"], timeout=2.0)
+        run_quiet(["amixer", "-c", "0", "sset", "Capture", "55"], timeout=2.0)
+        self.dsp.write_many([
+            ("input-device", "'mic_fixed_mono'"),
+            ("use-default-input-device", "false"),
+        ])
+        res = run_quiet(["pgrep", "-x", "easyeffects"], timeout=1.5)
+        if not res or res.returncode != 0:
+            try:
+                subprocess.Popen(["easyeffects"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(1.2)
+            except Exception:
+                self.set_msg("Could not launch EasyEffects — check installation.", "ERR")
+                return
+        run_quiet(["pactl", "set-default-source", "easyeffects_source"], timeout=2.0)
+        self.me_meter.start()
+        self.set_msg("Audio engine online (mic_fixed_mono -> EasyEffects).", "OK")
+        self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
+        self._poll_thread.start()
+
+    def _poll_loop(self):
+        while not self._stop_poll.is_set():
+            self._poll_once()
+            self._stop_poll.wait(1.2)
+
+    def _poll_once(self):
+        mac, name, connected = detect_bt_device()
+        res_links = run_quiet(["pw-link", "-io"], timeout=2.0)
+        bluez_out = f"bluez_output.{mac.replace(':', '_')}.1"
+        new_active = bool(connected and res_links and bluez_out in res_links.stdout)
+
+        res_mute = run_quiet(["pactl", "get-source-mute", "easyeffects_source"], timeout=1.2)
+        mute_state = self.muted
+        if res_mute and res_mute.returncode == 0:
+            mute_state = "yes" in res_mute.stdout.lower()
+
+        became_active = False
+        became_idle = False
+        with self._lock:
+            self.phone_mac = mac
+            self.phone_name = name
+            self.phone_connected = connected
+            self.muted = mute_state
+            if new_active and not self.call_active:
+                self.call_start = time.time()
+                became_active = True
+            elif not new_active and self.call_active:
+                self.call_start = None
+                became_idle = True
+            self.call_active = new_active
+
+        if became_active:
+            self.caller_meter.set_target(f"bluez_input.{mac.replace(':', '_')}.0")
+            self.caller_meter.start()
+            self._route_call_mic(bluez_out)
+        elif became_idle:
+            self.caller_meter.stop()
+            self.set_msg("Call ended — returned to standby.", "INFO")
+
+    def _route_call_mic(self, bluez_out):
+        res = run_quiet(["pactl", "list", "source-outputs"], timeout=2.0)
+        if not res or res.returncode != 0:
+            return
+        cur_id = None
+        for line in res.stdout.splitlines():
+            if line.startswith("Source Output #"):
+                cur_id = line.split("#")[1].strip()
+            elif bluez_out in line and cur_id:
+                run_quiet(["pactl", "move-source-output", cur_id, "easyeffects_source"], timeout=2.0)
+                self.set_msg(f"Call LIVE — routed uplink (#{cur_id}) -> EasyEffects", "OK")
+                break
+
+    def connect_phone(self):
+        if self.connecting:
+            return
+        mac = self.phone_mac
+        if not mac:
+            self.set_msg("No phone MAC set — pair phone or export PHONE_MAC=AA:BB:..", "WARN")
+            return
+        self.connecting = True
+        self.set_msg(f"Connecting Bluetooth to {mac}...", "INFO")
+
+        def _worker():
+            try:
+                run_quiet(["bluetoothctl", "connect", mac], timeout=6.0)
+                run_quiet(["pactl", "set-card-profile", f"bluez_card.{mac.replace(':', '_')}", "audio-gateway"], timeout=3.0)
+                self._poll_once()
+                if self.phone_connected:
+                    self.set_msg(f"Connected to {self.phone_name} (audio-gateway).", "OK")
+                else:
+                    self.set_msg("Connection failed — ensure phone Bluetooth is ON.", "ERR")
+            finally:
+                self.connecting = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def apply_mode_index(self, idx):
+        self.mode_idx = idx % len(MODES)
+        name, subtitle, pitch, gain, rev_idx, use_radio, _style = self._mode()
+        self.pitch = pitch
+        self.output_gain = gain
+        self.reverb_idx = rev_idx
+        self.radio = use_radio
+
+        pairs = [
+            ("input-device", "'mic_fixed_mono'"),
+            ("use-default-input-device", "false"),
+            ("pitch/0/rate-difference", "0.0"),
+            ("pitch/0/tempo-difference", "0.0"),
+            ("pitch/0/quick-seek", "true"),
+            ("pitch/0/input-gain", "0.0"),
+            ("pitch/0/anti-alias", "false"),
+            ("pitch/0/semitones", f"{self.pitch:.1f}"),
+            ("pitch/0/output-gain", f"{self.output_gain:.1f}"),
+            ("compressor/0/threshold", "-18.0"),
+            ("compressor/0/ratio", "3.5"),
+            ("compressor/0/attack", "15.0"),
+            ("compressor/0/release", "120.0"),
+            ("compressor/0/makeup", "4.0"),
+            ("compressor/0/bypass", "false"),
+        ]
+        pairs.extend(self._reverb_pairs())
+        if self.radio:
+            pairs.extend(self._radio_pairs())
+        pairs.append(("plugins", "[" + ", ".join(f"'{p}'" for p in self._plugin_list()) + "]"))
+        self.dsp.write_many(pairs)
+        self.set_msg(f"Preset -> {name.upper()} ({subtitle}) | {self.pitch:+.1f} st", "OK")
+
+    def reset_preset_values(self):
+        self.apply_mode_index(self.mode_idx)
+        self.set_msg(f"Reset {self._mode()[0].upper()} to factory defaults.", "INFO")
+
+    def _reverb_pairs(self):
+        _label, room, decay, amt = REVERBS[self.reverb_idx]
+        if not room:
+            return []
+        return [
+            ("reverb/0/room-size", f"'{room}'"),
+            ("reverb/0/decay-time", str(decay)),
+            ("reverb/0/amount", str(amt)),
+            ("reverb/0/dry", "0.0"),
+            ("reverb/0/hf-damp", "4000.0"),
+            ("reverb/0/bypass", "false"),
+        ]
+
+    def _radio_pairs(self):
+        return [
+            ("filter/0/mode", "'Band-pass'"),
+            ("filter/0/frequency", "1400.0"),
+            ("filter/0/resonance", "0.8"),
+            ("filter/0/bypass", "false"),
+        ]
+
+    def cycle_reverb(self):
+        self.reverb_idx = (self.reverb_idx + 1) % len(REVERBS)
+        pairs = self._reverb_pairs()
+        pairs.append(("plugins", "[" + ", ".join(f"'{p}'" for p in self._plugin_list()) + "]"))
+        self.dsp.write_many(pairs)
+        self.set_msg(f"Reverb -> {REVERBS[self.reverb_idx][0]}", "INFO")
+
+    def toggle_radio(self):
+        self.radio = not self.radio
+        pairs = self._radio_pairs() if self.radio else []
+        pairs.append(("plugins", "[" + ", ".join(f"'{p}'" for p in self._plugin_list()) + "]"))
+        self.dsp.write_many(pairs)
+        self.set_msg(f"Radio Filter -> {'ON' if self.radio else 'OFF'}", "INFO")
+
+    def toggle_denoise(self):
+        self.denoise = not self.denoise
+        self.dsp.write_many([
+            ("rnnoise/0/bypass", "false"),
+            ("plugins", "[" + ", ".join(f"'{p}'" for p in self._plugin_list()) + "]"),
+        ])
+        self.set_msg(f"RNNoise Denoise -> {'ON' if self.denoise else 'OFF'}", "INFO")
+
+    def toggle_mute(self):
+        self.muted = not self.muted
+        val = "1" if self.muted else "0"
+        threading.Thread(
+            target=lambda: run_quiet(["pactl", "set-source-mute", "easyeffects_source", val], timeout=1.5),
+            daemon=True,
+        ).start()
+        if self.muted:
+            self.set_msg("MIC MUTED — caller cannot hear you! [SPACE to unmute]", "WARN")
+        else:
+            self.set_msg("MIC LIVE — transmitting normally.", "OK")
+
+    def change_pitch(self, delta):
+        self.pitch = max(-12.0, min(12.0, round(self.pitch + delta, 1)))
+        self.dsp.write("pitch/0/semitones", f"{self.pitch:.1f}")
+        self._sync_plugins()
+        self.set_msg(f"Pitch -> {self.pitch:+.1f} semitones", "INFO")
+
+    def change_gain(self, delta):
+        self.output_gain = max(-6.0, min(10.0, round(self.output_gain + delta, 1)))
+        self.dsp.write("pitch/0/output-gain", f"{self.output_gain:.1f}")
+        self.set_msg(f"Output Gain -> {self.output_gain:+.1f} dB", "INFO")
+
+    def toggle_monitor(self):
+        if self.is_monitoring():
+            self.stop_monitor()
+            self.set_msg("Live Monitor -> OFF", "INFO")
+        else:
+            try:
+                self.monitor_proc = subprocess.Popen(
+                    [
+                        "pw-loopback",
+                        "--capture-props=target.object=easyeffects_source node.name=voxline_mon_in",
+                        "--playback-props=node.name=voxline_mon_out",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self.set_msg("Live Monitor -> ON (use headphones to avoid feedback!)", "WARN")
+            except Exception:
+                self.set_msg("Failed to start Live Monitor.", "ERR")
+
+    def stop_monitor(self):
+        if self.monitor_proc and self.monitor_proc.poll() is None:
+            self.monitor_proc.terminate()
+            try:
+                self.monitor_proc.wait(timeout=2)
+            except Exception:
+                self.monitor_proc.kill()
+        self.monitor_proc = None
+
+    def is_monitoring(self):
+        return bool(self.monitor_proc and self.monitor_proc.poll() is None)
+
+    def is_recording(self):
+        return bool(self.rec_me_proc and self.rec_me_proc.poll() is None)
+
+    def toggle_record(self):
+        if self.is_recording():
+            self.stop_record()
+        else:
+            rec_dir = os.path.expanduser("~/Calls")
+            os.makedirs(rec_dir, exist_ok=True)
+            self.rec_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.rec_start = time.time()
+            me_path = os.path.join(rec_dir, f"call_{self.rec_stamp}_me.wav")
+            caller_path = os.path.join(rec_dir, f"call_{self.rec_stamp}_caller.wav")
+            self.rec_me_proc = subprocess.Popen(
+                ["pw-record", "--target", "easyeffects_source", "--channels=1", "--rate=16000", "--format=s16", me_path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if self.call_active:
+                self.rec_caller_proc = subprocess.Popen(
+                    ["pw-record", "--target", self._bluez_in(), "--channels=1", "--rate=16000", "--format=s16", caller_path],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                self.set_msg(f"REC DUAL -> ~/Calls/call_{self.rec_stamp}_*.wav", "OK")
+            else:
+                self.rec_caller_proc = None
+                self.set_msg(f"REC MIC -> ~/Calls/call_{self.rec_stamp}_me.wav", "OK")
+
+    def stop_record(self):
+        rec_dir = os.path.expanduser("~/Calls")
+        had_caller = self.rec_caller_proc is not None
+        stamp = self.rec_stamp
+        for proc in (self.rec_me_proc, self.rec_caller_proc):
+            if proc and proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    proc.kill()
+        self.rec_me_proc = None
+        self.rec_caller_proc = None
+        self.rec_start = None
+        self.rec_stamp = None
+        if not stamp:
+            return
+        me_path = os.path.join(rec_dir, f"call_{stamp}_me.wav")
+        caller_path = os.path.join(rec_dir, f"call_{stamp}_caller.wav")
+        full_path = os.path.join(rec_dir, f"call_{stamp}_full.wav")
+        if had_caller and os.path.exists(me_path) and os.path.exists(caller_path):
+            self.merging = True
+            self.set_msg("Merging dual-track recording with ffmpeg...", "INFO")
+
+            def _merge():
+                try:
+                    run_quiet([
+                        "ffmpeg", "-y", "-i", me_path, "-i", caller_path,
+                        "-filter_complex", "amix=inputs=2:duration=longest", full_path,
+                    ], timeout=30.0)
+                    self.set_msg(f"Saved -> ~/Calls/{os.path.basename(full_path)}", "OK")
+                finally:
+                    self.merging = False
+
+            threading.Thread(target=_merge, daemon=True).start()
+        elif os.path.exists(me_path):
+            self.set_msg(f"Saved -> ~/Calls/{os.path.basename(me_path)}", "OK")
+
+    def _fmt_timer(self, start_ts):
+        if not start_ts:
+            return "--:--"
+        secs = max(0, int(time.time() - start_ts))
+        return f"{secs // 60:02d}:{secs % 60:02d}"
+
+    def call_timer_str(self):
+        return self._fmt_timer(self.call_start)
+
+    def rec_timer_str(self):
+        return self._fmt_timer(self.rec_start)
+
+    def cleanup(self):
+        self._stop_poll.set()
+        self.dsp.stop()
+        self.me_meter.stop()
+        self.caller_meter.stop()
+        self.stop_monitor()
+        if self.is_recording():
+            self.stop_record()
+        # Safety: restore unmuted mic if we muted it during this session
+        if self.muted and not self._was_muted_on_start:
+            run_quiet(["pactl", "set-source-mute", "easyeffects_source", "0"], timeout=1.5)
+
+
+def draw_box(stdscr, y, x, bh, bw, title="", attr=0, double=False):
+    h, w = stdscr.getmaxyx()
+    if y < 0 or x < 0 or y + bh > h or x + bw > w or bw < 4 or bh < 3:
+        return
+    tl, tr, bl, br, hz, vt = ("╔", "╗", "╚", "╝", "═", "║") if double else ("┌", "┐", "└", "┘", "─", "│")
+    try:
+        stdscr.addstr(y, x, tl + hz * (bw - 2) + tr, attr)
+        for row in range(y + 1, y + bh - 1):
+            stdscr.addstr(row, x, vt, attr)
+            stdscr.addstr(row, x + bw - 1, vt, attr)
+        stdscr.addstr(y + bh - 1, x, bl + hz * (bw - 2) + br, attr)
+        if title:
+            t = f" {title} "
+            stdscr.addstr(y, x + 2, t[: bw - 4], attr | curses.A_BOLD)
+    except curses.error:
+        pass
+
+
+def draw_vu(stdscr, y, x, level, peak, width, c_green, c_yellow, c_red, c_white):
+    """Draw color-zoned VU meter with peak-hold tick."""
+    filled = int(round(max(0.0, min(1.0, level)) * width))
+    peak_pos = int(round(max(0.0, min(1.0, peak)) * (width - 1))) if peak > 0.03 else -1
+    y_thresh = int(width * 0.62)
+    r_thresh = int(width * 0.85)
+    for i in range(width):
+        if i < filled:
+            col = c_red if i >= r_thresh else (c_yellow if i >= y_thresh else c_green)
+            ch = "█"
+            attr = col | curses.A_BOLD
+        elif i == peak_pos:
+            col = c_red if i >= r_thresh else (c_yellow if i >= y_thresh else c_green)
+            ch = "│"
+            attr = col | curses.A_BOLD
+        else:
+            ch = "░"
+            attr = c_white | curses.A_DIM
+        try:
+            stdscr.addstr(y, x + i, ch, attr)
+        except curses.error:
+            pass
+
+
+def draw_fader(stdscr, y, x, val, vmin, vmax, zero_val, width, attr_active, attr_rail):
+    """Draw calibrated studio fader rail with zero-notch and diamond thumb."""
+    pos = int(round((val - vmin) / (vmax - vmin) * (width - 1)))
+    zero_pos = int(round((zero_val - vmin) / (vmax - vmin) * (width - 1)))
+    try:
+        stdscr.addstr(y, x, "[", attr_rail)
+        for i in range(width):
+            if i == pos:
+                stdscr.addstr(y, x + 1 + i, "◆", attr_active | curses.A_BOLD)
+            elif i == zero_pos:
+                stdscr.addstr(y, x + 1 + i, "┼", attr_rail)
+            else:
+                lo, hi = min(pos, zero_pos), max(pos, zero_pos)
+                if lo < i < hi:
+                    stdscr.addstr(y, x + 1 + i, "═", attr_active)
+                else:
+                    stdscr.addstr(y, x + 1 + i, "─", attr_rail | curses.A_DIM)
+        stdscr.addstr(y, x + 1 + width, "]", attr_rail)
+    except curses.error:
+        pass
+
+
+def draw_help_overlay(stdscr, c_cyan, c_green, c_yellow, c_white):
+    h, w = stdscr.getmaxyx()
+    bw = min(66, w - 4)
+    bh = min(18, h - 4)
+    y0 = max(1, (h - bh) // 2)
+    x0 = max(2, (w - bw) // 2)
+    # Clear box interior
+    blank = " " * (bw - 2)
+    for row in range(y0 + 1, y0 + bh - 1):
+        try:
+            stdscr.addstr(row, x0 + 1, blank, c_white)
+        except curses.error:
+            pass
+    draw_box(stdscr, y0, x0, bh, bw, "KEYBOARD SHORTCUTS  //  [?] or [ESC] to close", c_cyan, double=True)
+    rows = [
+        ("1 - 9, 0",       "Jump directly to voice preset"),
+        ("[ / ]",          "Cycle previous / next preset (12 total)"),
+        ("← / →  (- / +)", "Live Pitch shift (-12.0 to +12.0 st, step 0.5)"),
+        ("↑ / ↓",          "Live Output Gain (-6.0 to +10.0 dB, step 1.0)"),
+        ("z",              "Reset Pitch & Gain to current preset defaults"),
+        ("SPACE",          "Instant MIC MUTE toggle (safe unmute on exit)"),
+        ("v",              "Cycle Reverb stage: OFF → ROOM → HALL → CAVE"),
+        ("f",              "Toggle Radio Band-pass filter (1.4 kHz)"),
+        ("n",              "Toggle RNNoise AI background noise suppression"),
+        ("m",              "Toggle Live Monitor (use headphones!)"),
+        ("r",              "Start / Stop dual-track REC (auto-merge -> ~/Calls)"),
+        ("c",              "Reconnect phone Bluetooth (audio-gateway)"),
+        ("q",              "Clean quit (stops REC/MON & restores mic)"),
+    ]
+    for i, (key, desc) in enumerate(rows):
+        if y0 + 2 + i >= y0 + bh - 1:
+            break
+        try:
+            stdscr.addstr(y0 + 2 + i, x0 + 3, f"{key:<16}", c_yellow | curses.A_BOLD)
+            stdscr.addstr(y0 + 2 + i, x0 + 20, desc[: bw - 22], c_white)
+        except curses.error:
+            pass
+
+
+def draw_ui(stdscr, ctrl):
+    stdscr.erase()
+    h, w = stdscr.getmaxyx()
+
+    def put(y, x, text, attr=0):
+        if 0 <= y < h and 0 <= x < w:
+            try:
+                stdscr.addstr(y, x, text[: max(0, w - x - (1 if y == h - 1 else 0))], attr)
+            except curses.error:
+                pass
+
+    c_cyan = curses.color_pair(1)
+    c_green = curses.color_pair(2)
+    c_yellow = curses.color_pair(3)
+    c_red = curses.color_pair(4)
+    c_white = curses.color_pair(5)
+    c_magenta = curses.color_pair(6)
+
+    if w < 72 or h < 22:
+        put(1, 2, "Terminal too small — resize to at least 80x24.", c_yellow | curses.A_BOLD)
+        put(3, 2, f"MODE: {ctrl._mode()[0].upper()} | PITCH: {ctrl.pitch:+.1f} st | GAIN: {ctrl.output_gain:+.1f} dB", c_cyan)
+        put(5, 2, "1-0 Mode  ←→ Pitch  SPC Mute  r Rec  m Mon  q Quit", c_white)
+        stdscr.refresh()
+        return
+
+    # Full-screen edge-to-edge layout across any terminal size
+    top_w = w
+    x0 = 0
+
+    # Vertical budget (header=3, footer+status=2, rest expands to fill screen!)
+    hdr_h = 3
+    foot_h = 2
+    chain_h = 3 if h >= 30 else 1
+    pre_h = 8 if h >= 34 else (7 if h >= 29 else 6)
+    box_h = max(12, h - hdr_h - chain_h - pre_h - foot_h)
+
+    # === HEADER (rows 0..2) ===
+    title = "VOXLINE  //  STUDIO CONSOLE" if top_w >= 86 else "VOXLINE CONSOLE"
+    draw_box(stdscr, 0, x0, hdr_h, top_w, title, c_cyan, double=True)
+
+    if ctrl.connecting:
+        bt_txt, bt_col = "◌ BT: CONNECT..", c_yellow | curses.A_BOLD
+    elif ctrl.phone_connected:
+        max_name = 18 if top_w >= 110 else (14 if top_w >= 88 else 11)
+        bt_txt, bt_col = f"● BT: {ctrl.phone_name[:max_name]}", c_green | curses.A_BOLD
+    else:
+        bt_txt, bt_col = "○ BT: OFFLINE", c_red | curses.A_BOLD
+
+    call_txt = f"● CALL {ctrl.call_timer_str()}" if ctrl.call_active else "○ STANDBY"
+    call_col = (c_green | curses.A_BOLD) if ctrl.call_active else (c_white | curses.A_DIM)
+
+    put(1, x0 + 2, bt_txt, bt_col)
+    put(1, x0 + 2 + len(bt_txt) + 2, call_txt, call_col)
+
+    # Right-aligned badges so they never collide at any width
+    badges = []
+    if ctrl.muted:
+        badges.append(("■ MUTE", c_red | curses.A_BOLD | curses.A_REVERSE))
+    if ctrl.merging:
+        badges.append(("◌ MERGE", c_cyan | curses.A_BOLD))
+    elif ctrl.is_recording():
+        blink_dot = "●" if (ctrl.frame // 6) % 2 == 0 else "○"
+        badges.append((f"{blink_dot} REC {ctrl.rec_timer_str()}", c_red | curses.A_BOLD))
+    else:
+        badges.append(("○ REC", c_white | curses.A_DIM))
+    badges.append(("● MON" if ctrl.is_monitoring() else "○ MON",
+                   (c_yellow | curses.A_BOLD) if ctrl.is_monitoring() else (c_white | curses.A_DIM)))
+
+    rx = x0 + top_w - 2
+    for text, attr in reversed(badges):
+        rx -= len(text)
+        if rx > x0 + 34:
+            put(1, rx, text, attr)
+        rx -= 2
+
+    # === 3-COLUMN CONSOLE DECK (expands to fill height & width!) ===
+    av_w = max(20, min(30, w // 4))
+    gap = 1 if top_w >= 84 else 0
+    mid_w = top_w - (av_w * 2) - (gap * 2)
+    y_main = hdr_h
+    mid_x = x0 + av_w + gap
+    cal_x = mid_x + mid_w + gap
+    vu_w = av_w - 4
+    av_pad_x = (av_w - 16) // 2
+    inner_h = box_h - 2
+    # Center the 10-row avatar+VU block vertically inside tall panels
+    av_top_pad = max(0, (inner_h - 10) // 2)
+
+    me_lvl, me_peak, me_db, me_clip = ctrl.me_meter.sample()
+    cal_lvl, cal_peak, cal_db, _cal_clip = ctrl.caller_meter.sample()
+    ctrl.me_hist.append(0.0 if ctrl.muted else me_lvl)
+    ctrl.cal_hist.append(cal_lvl if ctrl.call_active else 0.0)
+
+    me_talk = 0 if ctrl.muted else (2 if me_lvl > 0.42 else (1 if me_lvl > 0.16 else 0))
+    cal_talk = 0 if not ctrl.call_active else (2 if cal_lvl > 0.38 else (1 if cal_lvl > 0.14 else 0))
+    me_blink = (ctrl.frame % 95) in (0, 1)
+    cal_blink = ((ctrl.frame + 47) % 110) in (0, 1)
+
+    mode_name, mode_sub, _p, _g, _rev, _rad, av_style = ctrl._mode()
+
+    # Left: YOU [TX]
+    if ctrl.muted:
+        me_col = c_red
+        me_title = "YOU [MUTED]"
+    else:
+        me_col = (
+            c_red if av_style == "monster"
+            else c_magenta if av_style == "high"
+            else c_cyan if ctrl.radio
+            else c_green
+        )
+        me_title = "YOU [TX]"
+    draw_box(stdscr, y_main, x0, box_h, av_w, me_title, me_col if (me_talk or ctrl.muted) else c_cyan)
+    ay = y_main + 1 + av_top_pad
+    for i, line in enumerate(pixel_avatar(av_style, me_talk, ctrl.radio, me_blink, ctrl.muted, ctrl.frame)):
+        put(ay + i, x0 + av_pad_x, line, (me_col | curses.A_BOLD) if me_talk else me_col)
+    draw_vu(stdscr, ay + 8, x0 + 2, 0.0 if ctrl.muted else me_lvl, 0.0 if ctrl.muted else me_peak, vu_w, c_green, c_yellow, c_red, c_white)
+    me_state = "MUTED" if ctrl.muted else ("CLIP!" if me_clip else (f"{me_db:+.0f}dB" if me_talk else "QUIET"))
+    me_st_attr = (c_red | curses.A_BOLD) if (me_clip or ctrl.muted) else (me_col | curses.A_BOLD if me_talk else c_white | curses.A_DIM)
+    left_lbl = mode_name.upper()[: max(6, vu_w - 7)]
+    put(ay + 9, x0 + 2, f"{left_lbl:<{vu_w - 6}}{me_state:>6}", me_st_attr)
+    if box_h >= 16:
+        pk_db = -60.0 if ctrl.muted or me_peak <= 0.01 else (me_peak * 47.0 - 50.0)
+        put(y_main + box_h - 2, x0 + 2, f"{'PEAK ' + f'{pk_db:+.0f} dB':^{vu_w}}", c_white | curses.A_DIM)
+
+    # Center: DSP MIXER
+    draw_box(stdscr, y_main, mid_x, box_h, mid_w, "DSP MIXER", c_cyan)
+    banner = f"▶ {mode_name.upper()}  —  {mode_sub}"
+    put(y_main + 1, mid_x + 2, banner[: mid_w - 4], c_green | curses.A_BOLD)
+    put(y_main + 2, mid_x + 2, "─" * (mid_w - 4), c_cyan | curses.A_DIM)
+
+    fader_w = max(13, min(64, mid_w - 20))
+    lbl_pitch = f"PIT {ctrl.pitch:+5.1f}st "
+    put(y_main + 3, mid_x + 2, lbl_pitch, c_yellow | curses.A_BOLD)
+    draw_fader(stdscr, y_main + 3, mid_x + 2 + len(lbl_pitch), ctrl.pitch, -12.0, 12.0, 0.0, fader_w, c_yellow, c_cyan)
+
+    lbl_gain = f"GAN {ctrl.output_gain:+5.1f}dB "
+    put(y_main + 4, mid_x + 2, lbl_gain, c_cyan | curses.A_BOLD)
+    draw_fader(stdscr, y_main + 4, mid_x + 2 + len(lbl_gain), ctrl.output_gain, -6.0, 10.0, 0.0, fader_w, c_green, c_cyan)
+
+    put(y_main + 5, mid_x + 2, "─" * (mid_w - 4), c_cyan | curses.A_DIM)
+
+    rev_lbl = REVERBS[ctrl.reverb_idx][0]
+    col2_x = mid_x + max(18, (mid_w // 2) + 1)
+    put(y_main + 6, mid_x + 2, "[v]REV:", c_white | curses.A_DIM)
+    put(y_main + 6, mid_x + 10, f"{rev_lbl:<4}", (c_magenta | curses.A_BOLD) if ctrl.reverb_idx else (c_white | curses.A_DIM))
+    put(y_main + 6, col2_x, "[f]RAD:", c_white | curses.A_DIM)
+    put(y_main + 6, col2_x + 8, "ON " if ctrl.radio else "OFF", (c_cyan | curses.A_BOLD) if ctrl.radio else (c_white | curses.A_DIM))
+
+    put(y_main + 7, mid_x + 2, "[n]DEN:", c_white | curses.A_DIM)
+    put(y_main + 7, mid_x + 10, "ON  " if ctrl.denoise else "OFF ", (c_green | curses.A_BOLD) if ctrl.denoise else (c_white | curses.A_DIM))
+    put(y_main + 7, col2_x, "[m]MON:", c_white | curses.A_DIM)
+    put(y_main + 7, col2_x + 8, "ON " if ctrl.is_monitoring() else "OFF", (c_yellow | curses.A_BOLD) if ctrl.is_monitoring() else (c_white | curses.A_DIM))
+
+    put(y_main + 8, mid_x + 2, "─" * (mid_w - 4), c_cyan | curses.A_DIM)
+
+    # Extra live TX/RX scrolling waveform strips when vertical space allows!
+    if box_h >= 15:
+        spark = " ▁▂▃▄▅▆▇█"
+        wave_w = max(12, mid_w - 10)
+        tx_vals = list(ctrl.me_hist)[-wave_w:]
+        rx_vals = list(ctrl.cal_hist)[-wave_w:]
+        wy = y_main + 9
+        tx_str = "".join(spark[min(8, int(v * 8.99))] for v in tx_vals)
+        rx_str = "".join(spark[min(8, int(v * 8.99))] for v in rx_vals)
+        put(wy, mid_x + 2, "TX ", c_green | curses.A_BOLD)
+        put(wy, mid_x + 5, tx_str, (c_red if ctrl.muted else c_green))
+        if box_h >= 16:
+            put(wy + 1, mid_x + 2, "RX ", c_cyan | curses.A_BOLD)
+            put(wy + 1, mid_x + 5, rx_str, c_cyan if ctrl.call_active else (c_white | curses.A_DIM))
+        if box_h >= 17:
+            put(wy + 2, mid_x + 2, "─" * (mid_w - 4), c_cyan | curses.A_DIM)
+
+    # Animated audio link bridge anchored near bottom of DSP MIXER
+    bridge_y = y_main + box_h - 3
+    if ctrl.muted:
+        bridge = "TX ╳╳ MUTED ╳╳ RX"
+        b_col = c_red | curses.A_BOLD
+    elif ctrl.call_active:
+        anim = ["◄══ ══►", "◄═   ═►", "◄ ═ ═ ►", "◄  ═  ►"][(ctrl.frame // 4) % 4]
+        bridge = f"TX {anim} RX"
+        b_col = c_green | curses.A_BOLD
+    else:
+        bridge = "TX · · · · · RX"
+        b_col = c_white | curses.A_DIM
+    bx = mid_x + max(2, (mid_w - len(bridge)) // 2)
+    put(bridge_y, bx, bridge, b_col)
+
+    hint = "←→ Pitch  ↑↓ Gain  z Reset  SPC Mute"
+    if len(hint) > mid_w - 4:
+        hint = "←→ Pitch  ↑↓ Gain  z Reset"
+    hx = mid_x + max(2, (mid_w - len(hint)) // 2)
+    put(y_main + box_h - 2, hx, hint, c_cyan | curses.A_DIM)
+
+    # Right: CALLER [RX]
+    cal_col = c_green if cal_talk else (c_cyan if ctrl.call_active else (c_white | curses.A_DIM))
+    draw_box(stdscr, y_main, cal_x, box_h, av_w, "CALLER [RX]", cal_col)
+    for i, line in enumerate(pixel_avatar("normal", cal_talk, False, cal_blink, False, ctrl.frame, caller=True)):
+        put(ay + i, cal_x + av_pad_x, line, (cal_col | curses.A_BOLD) if cal_talk else cal_col)
+    draw_vu(stdscr, ay + 8, cal_x + 2, cal_lvl if ctrl.call_active else 0.0, cal_peak if ctrl.call_active else 0.0, vu_w, c_green, c_yellow, c_red, c_white)
+    cal_state = f"{cal_db:+.0f} dB" if cal_talk else ("ONLINE" if ctrl.call_active else "STANDBY")
+    put(ay + 9, cal_x + 2, f"{cal_state:^{vu_w}}", cal_col | (curses.A_BOLD if cal_talk else 0))
+    if box_h >= 16:
+        cpk_db = -60.0 if (not ctrl.call_active or cal_peak <= 0.01) else (cal_peak * 47.0 - 50.0)
+        put(y_main + box_h - 2, cal_x + 2, f"{'PEAK ' + f'{cpk_db:+.0f} dB':^{vu_w}}", c_white | curses.A_DIM)
+
+    # === LIVE DSP SIGNAL CHAIN STRIP ===
+    y_chain = y_main + box_h
+    nodes = [
+        ("MIC", True, c_red if ctrl.muted else c_green),
+        ("RNN", ctrl.denoise, c_green),
+        (f"PIT {ctrl.pitch:+.1f}", abs(ctrl.pitch) > 0.01 or mode_name != "clean", c_yellow),
+        ("CMP", True, c_cyan),
+        ("RAD", ctrl.radio, c_cyan),
+        (REVERBS[ctrl.reverb_idx][0][:4] if ctrl.reverb_idx else "REV", ctrl.reverb_idx > 0, c_magenta),
+        ("BT" if ctrl.call_active else "SRC", True, c_green if ctrl.call_active else c_white),
+    ]
+    if chain_h == 3:
+        draw_box(stdscr, y_chain, x0, 3, top_w, "SIGNAL CHAIN", c_cyan | curses.A_DIM)
+        chain_row = y_chain + 1
+        prefix = ""
+    else:
+        chain_row = y_chain
+        prefix = "CHAIN  "
+    total_chain_len = len(prefix) + sum(len(f"[{lbl}]") for lbl, _, _ in nodes) + 2 * (len(nodes) - 1)
+    cx = x0 + max(1, (top_w - total_chain_len) // 2)
+    if prefix:
+        put(chain_row, cx, prefix, c_cyan | curses.A_DIM)
+        cx += len(prefix)
+    for idx, (lbl, active, col) in enumerate(nodes):
+        chip = f"[{lbl}]"
+        attr = (col | curses.A_BOLD) if active else (c_white | curses.A_DIM)
+        put(chain_row, cx, chip, attr)
+        cx += len(chip)
+        if idx < len(nodes) - 1:
+            put(chain_row, cx, "─►", c_cyan if active else (c_white | curses.A_DIM))
+            cx += 2
+
+    # === VOICE PRESETS DECK 3x4 ===
+    y_pre = y_chain + chain_h
+    draw_box(stdscr, y_pre, x0, pre_h, top_w, "PRESETS  [1-9, 0  |  [ / ]]", c_cyan)
+    col_w = (top_w - 4) // 3
+    show_sub = col_w >= 36
+    pre_pad_y = max(0, (pre_h - 2 - 4) // 2)
+    for i, (mname, msub, mpitch, *_r) in enumerate(MODES):
+        col = i // 4
+        row = i % 4
+        px = x0 + 2 + col * col_w
+        py = y_pre + 1 + pre_pad_y + row
+        active = (i == ctrl.mode_idx)
+        qk = INV_QUICK.get(i)
+        badge = f"[{qk}]" if qk else "   "
+        mark = "▶" if active else " "
+        if show_sub:
+            txt = f"{mark}{badge} {mname:<9} {mpitch:+5.1f}st  {msub[: max(6, col_w - 26)]}"
+        else:
+            txt = f"{mark}{badge} {mname:<9} {mpitch:+5.1f}st"
+        txt = txt[: col_w - 1]
+        if active:
+            put(py, px, txt.ljust(col_w - 1), c_green | curses.A_BOLD | curses.A_REVERSE)
+        else:
+            put(py, px, txt, c_white)
+
+    # === FOOTER KEYBAR (h - 2) & STATUS BAR (h - 1) ===
+    y_foot = h - 2
+    keybar = "1-0 Mode  [/] ±1  ←→ Pitch  ↑↓ Gain  z Reset  SPC Mute  v Rev  f Rad  n Den  m Mon  r Rec  c BT  ? Help  q Quit"
+    if len(keybar) > top_w - 2:
+        keybar = "1-0 Mode  [/] ±1  ←→ Pitch  ↑↓ Gain  SPC Mute  r Rec  m Mon  c BT  ? Help  q Quit"
+    if len(keybar) > top_w - 2:
+        keybar = "1-0 Mode  ←→ Pitch  ↑↓ Gain  SPC Mute  r Rec  m Mon  c BT  ? Help  q Quit"
+    put(y_foot, x0 + 1, keybar, c_white | curses.A_DIM)
+
+    ts, lvl, msg = ctrl.get_msg()
+    lvl_col = {"OK": c_green, "WARN": c_yellow, "ERR": c_red}.get(lvl, c_cyan)
+    put(y_foot + 1, x0 + 1, f"[{ts}] ", c_white | curses.A_DIM)
+    put(y_foot + 1, x0 + 12, f"{lvl:<4} ", lvl_col | curses.A_BOLD)
+    put(y_foot + 1, x0 + 17, msg[: max(10, top_w - 18)], lvl_col)
+
+    if ctrl.show_help:
+        draw_help_overlay(stdscr, c_cyan, c_green, c_yellow, c_white)
+
+    stdscr.refresh()
+
+
+def main(stdscr):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    curses.start_color()
+    curses.use_default_colors()
+    curses.init_pair(1, curses.COLOR_CYAN, -1)
+    curses.init_pair(2, curses.COLOR_GREEN, -1)
+    curses.init_pair(3, curses.COLOR_YELLOW, -1)
+    curses.init_pair(4, curses.COLOR_RED, -1)
+    curses.init_pair(5, curses.COLOR_WHITE, -1)
+    curses.init_pair(6, curses.COLOR_MAGENTA, -1)
+
+    stdscr.nodelay(True)
+    stdscr.timeout(50)  # ~20 FPS for crisp VU meters & smooth lip-sync
+
+    ctrl = VoiceController()
+    ctrl.ensure_audio_ready()
+
+    try:
+        while True:
+            ctrl.frame += 1
+            draw_ui(stdscr, ctrl)
+            ch = stdscr.getch()
+            if ch == -1 or ch == curses.KEY_RESIZE:
+                continue
+            if ctrl.show_help:
+                if ch in (ord("?"), ord("h"), ord("H"), 27, ord("q"), ord("Q")):
+                    ctrl.show_help = False
+                continue
+
+            if ch in (ord("q"), ord("Q")):
+                break
+            elif ch in (ord("?"), ord("h"), ord("H")):
+                ctrl.show_help = True
+            elif ch == ord(" "):
+                ctrl.toggle_mute()
+            elif ch in (ord("z"), ord("Z")):
+                ctrl.reset_preset_values()
+            elif 0 <= ch < 128 and chr(ch) in QUICK_KEYS:
+                ctrl.apply_mode_index(QUICK_KEYS[chr(ch)])
+            elif ch == ord("["):
+                ctrl.apply_mode_index(ctrl.mode_idx - 1)
+            elif ch == ord("]"):
+                ctrl.apply_mode_index(ctrl.mode_idx + 1)
+            elif ch in (curses.KEY_RIGHT, ord("+"), ord("=")):
+                ctrl.change_pitch(0.5)
+            elif ch in (curses.KEY_LEFT, ord("-"), ord("_")):
+                ctrl.change_pitch(-0.5)
+            elif ch == curses.KEY_UP:
+                ctrl.change_gain(1.0)
+            elif ch == curses.KEY_DOWN:
+                ctrl.change_gain(-1.0)
+            elif ch in (ord("v"), ord("V")):
+                ctrl.cycle_reverb()
+            elif ch in (ord("f"), ord("F")):
+                ctrl.toggle_radio()
+            elif ch in (ord("n"), ord("N")):
+                ctrl.toggle_denoise()
+            elif ch in (ord("m"), ord("M")):
+                ctrl.toggle_monitor()
+            elif ch in (ord("r"), ord("R")):
+                ctrl.toggle_record()
+            elif ch in (ord("c"), ord("C")):
+                ctrl.connect_phone()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ctrl.cleanup()
+
+
+if __name__ == "__main__":
+    curses.wrapper(main)

@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEFAULT_MAC="${PHONE_MAC:-}"
+EE_IN="/com/github/wwmm/easyeffects/streaminputs"
+
+detect_mac() {
+  if [ -n "${PHONE_MAC:-}" ]; then
+    echo "$PHONE_MAC"
+    return
+  fi
+  local found
+  found=$(pactl list cards short 2>/dev/null | grep -oE 'bluez_card\.[0-9A-Fa-f_]{17}' | head -n1 | sed 's/bluez_card\.//; s/_/:/g' | tr '[:lower:]' '[:upper:]' || true)
+  if [ -n "$found" ]; then
+    echo "$found"
+  else
+    echo "$DEFAULT_MAC"
+  fi
+}
+
+MAC="$(detect_mac)"
+CARD="bluez_card.${MAC//:/_}"
+BLUEZ_OUT="bluez_output.${MAC//:/_}.1"
+BLUEZ_IN="bluez_input.${MAC//:/_}.0"
+
+MODE=""
+RECORD=0
+ONLY_SWITCH=0
+
+show_list() {
+  cat << 'EOF'
+voxline-cli — الأوضاع المتاحة:
+  1  boss      ضخم / سينمائي   (Pitch -6.0 + Compressor + Reverb)
+  2  deep      عميق / راديو    (Pitch -3.5 + Compressor)
+  3  disguise  تمويه طبيعي     (Pitch +3.0 + Compressor)
+  4  high      رفيع / شاب      (Pitch +6.0 + Compressor)
+  5  monster   وحش / مرعب      (Pitch -9.0 + Compressor + Reverb قوي)
+  6  radio     لاسلكي / روبوت  (Pitch -2.0 + Filter + Compressor)
+  7  clean     صوتك الطبيعي النقي (بدون تغيير الصوت)
+
+أوامر إضافية:
+  voxline-cli 1             تشغيل وضع + مراقبة وتوجيه المكالمة
+  voxline-cli 2 --record    تشغيل وضع + تسجيل ودمج الطرفين في ~/Calls/
+  voxline-cli 4 --only      تغيير الوضع فوراً أثناء مكالمة شغالة
+  voxline-cli doctor        فحص جاهزية النظام والبلوتوث والصوت
+  voxline-cli list          عرض هذه القائمة
+  voxline                   تشغيل الواجهة التفاعلية الكاملة (12 وضعاً)
+
+تحديد الهاتف يدوياً (اختياري):
+  PHONE_MAC="AA:BB:CC:DD:EE:FF" voxline-cli 1
+EOF
+}
+
+run_doctor() {
+  echo "=== voxline System Check ==="
+  for cmd in python3 easyeffects dconf pw-cat pw-record pw-loopback pw-link pactl amixer bluetoothctl; do
+    command -v "$cmd" >/dev/null 2>&1 && echo "  [OK]   $cmd" || echo "  [MISS] $cmd"
+  done
+  command -v ffmpeg >/dev/null 2>&1 && echo "  [OK]   ffmpeg (auto-merge)" || echo "  [WARN] ffmpeg missing (optional)"
+
+  echo ""
+  echo "=== Services & Audio Nodes ==="
+  systemctl is-active --quiet bluetooth && echo "  [OK]   bluetooth.service active" || echo "  [WARN] bluetooth.service inactive"
+  pgrep -x easyeffects >/dev/null 2>&1 && echo "  [OK]   easyeffects running" || echo "  [WARN] easyeffects not running"
+  pactl list sources short 2>/dev/null | grep -q "mic_fixed_mono" && echo "  [OK]   mic_fixed_mono active" || echo "  [MISS] mic_fixed_mono (check 60-mic-mono-fix.conf)"
+  pactl list sources short 2>/dev/null | grep -q "easyeffects_source" && echo "  [OK]   easyeffects_source active" || echo "  [WARN] easyeffects_source missing"
+  pactl list cards short 2>/dev/null | grep -q "bluez_card\." && echo "  [OK]   Bluetooth phone card detected ($MAC)" || echo "  [INFO] No Bluetooth phone connected${MAC:+ (default MAC: $MAC)}"
+  echo "  [INFO] Default source: $(pactl get-default-source 2>/dev/null || echo 'unknown')"
+}
+
+apply_mode() {
+  local m="$1"
+
+  dconf write "$EE_IN/input-device" "'mic_fixed_mono'"
+  dconf write "$EE_IN/use-default-input-device" "false"
+  dconf write "$EE_IN/pitch/0/rate-difference" "0.0"
+  dconf write "$EE_IN/pitch/0/tempo-difference" "0.0"
+  dconf write "$EE_IN/pitch/0/quick-seek" "true"
+  dconf write "$EE_IN/pitch/0/input-gain" "0.0"
+  dconf write "$EE_IN/pitch/0/anti-alias" "false"
+
+  dconf write "$EE_IN/compressor/0/threshold" "-18.0"
+  dconf write "$EE_IN/compressor/0/ratio" "3.5"
+  dconf write "$EE_IN/compressor/0/attack" "15.0"
+  dconf write "$EE_IN/compressor/0/release" "120.0"
+  dconf write "$EE_IN/compressor/0/makeup" "4.0"
+  dconf write "$EE_IN/compressor/0/bypass" "false"
+
+  case "$m" in
+    boss)
+      dconf write "$EE_IN/pitch/0/semitones" "-6.0"
+      dconf write "$EE_IN/pitch/0/output-gain" "2.0"
+      dconf write "$EE_IN/reverb/0/room-size" "'Medium'"
+      dconf write "$EE_IN/reverb/0/decay-time" "1.2"
+      dconf write "$EE_IN/reverb/0/amount" "-14.0"
+      dconf write "$EE_IN/reverb/0/dry" "0.0"
+      dconf write "$EE_IN/reverb/0/hf-damp" "4000.0"
+      dconf write "$EE_IN/reverb/0/bypass" "false"
+      dconf write "$EE_IN/plugins" "['pitch#0', 'compressor#0', 'reverb#0']"
+      ;;
+    deep)
+      dconf write "$EE_IN/pitch/0/semitones" "-3.5"
+      dconf write "$EE_IN/pitch/0/output-gain" "2.0"
+      dconf write "$EE_IN/plugins" "['pitch#0', 'compressor#0']"
+      ;;
+    disguise)
+      dconf write "$EE_IN/pitch/0/semitones" "3.0"
+      dconf write "$EE_IN/pitch/0/output-gain" "2.0"
+      dconf write "$EE_IN/plugins" "['pitch#0', 'compressor#0']"
+      ;;
+    high)
+      dconf write "$EE_IN/pitch/0/semitones" "6.0"
+      dconf write "$EE_IN/pitch/0/output-gain" "2.5"
+      dconf write "$EE_IN/plugins" "['pitch#0', 'compressor#0']"
+      ;;
+    monster)
+      dconf write "$EE_IN/pitch/0/semitones" "-9.0"
+      dconf write "$EE_IN/pitch/0/output-gain" "3.0"
+      dconf write "$EE_IN/reverb/0/room-size" "'Large'"
+      dconf write "$EE_IN/reverb/0/decay-time" "2.0"
+      dconf write "$EE_IN/reverb/0/amount" "-9.0"
+      dconf write "$EE_IN/reverb/0/dry" "0.0"
+      dconf write "$EE_IN/reverb/0/hf-damp" "3000.0"
+      dconf write "$EE_IN/reverb/0/bypass" "false"
+      dconf write "$EE_IN/plugins" "['pitch#0', 'compressor#0', 'reverb#0']"
+      ;;
+    radio)
+      dconf write "$EE_IN/pitch/0/semitones" "-2.0"
+      dconf write "$EE_IN/pitch/0/output-gain" "3.0"
+      dconf write "$EE_IN/filter/0/mode" "'Band-pass'"
+      dconf write "$EE_IN/filter/0/frequency" "1400.0"
+      dconf write "$EE_IN/filter/0/resonance" "0.8"
+      dconf write "$EE_IN/filter/0/bypass" "false"
+      dconf write "$EE_IN/plugins" "['pitch#0', 'filter#0', 'compressor#0']"
+      ;;
+    clean)
+      dconf write "$EE_IN/plugins" "['compressor#0']"
+      ;;
+    *)
+      echo "وضع غير معروف: $m"
+      show_list
+      exit 1
+      ;;
+  esac
+
+  echo "✔ تم تفعيل الوضع: $m"
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --record|-r) RECORD=1 ;;
+    --only|-o)   ONLY_SWITCH=1 ;;
+    doctor|check|--doctor)
+      run_doctor
+      exit 0
+      ;;
+    list|--list|-l|-h|--help)
+      show_list
+      exit 0
+      ;;
+    1|boss)     MODE="boss" ;;
+    2|deep)     MODE="deep" ;;
+    3|disguise) MODE="disguise" ;;
+    4|high)     MODE="high" ;;
+    5|monster)  MODE="monster" ;;
+    6|radio)    MODE="radio" ;;
+    7|clean)    MODE="clean" ;;
+    *)
+      echo "خيار غير معروف: $arg"
+      show_list
+      exit 1
+      ;;
+  esac
+done
+
+if [ -n "$MODE" ]; then
+  apply_mode "$MODE"
+fi
+
+if [ "$ONLY_SWITCH" = "1" ]; then
+  exit 0
+fi
+
+echo "=== 1) Setting clean mic gain ==="
+amixer -c 0 sset 'Internal Mic Boost' 1 >/dev/null 2>&1 || true
+amixer -c 0 sset 'Capture' 55 >/dev/null 2>&1 || true
+
+if [ -n "$MAC" ]; then
+  echo "=== 2) Connecting phone ($MAC) ==="
+  bluetoothctl connect "$MAC" >/dev/null 2>&1 || true
+  sleep 1
+  pactl set-card-profile "$CARD" audio-gateway >/dev/null 2>&1 || true
+else
+  echo "=== 2) No PHONE_MAC set — waiting for an already-connected Bluetooth phone ==="
+fi
+
+echo "=== 3) Starting EasyEffects (if not running) ==="
+if ! pgrep -x easyeffects >/dev/null 2>&1; then
+  nohup easyeffects >/dev/null 2>&1 &
+  sleep 2
+fi
+pactl set-default-source easyeffects_source >/dev/null 2>&1 || true
+
+echo "=== Ready! Waiting for call on $MAC (Ctrl+C to stop) ==="
+echo "To switch mode mid-call: voxline-cli <mode> --only  (or launch voxline)"
+
+while true; do
+  if pw-link -io 2>/dev/null | grep -q "$BLUEZ_OUT"; then
+    SO_ID=$(pactl list source-outputs 2>/dev/null | awk -v pat="$BLUEZ_OUT" '/^Source Output #/{id=$3; gsub("#","",id)} $0 ~ pat{print id; exit}')
+    if [ -n "$SO_ID" ]; then
+      pactl move-source-output "$SO_ID" easyeffects_source >/dev/null 2>&1 || true
+      echo "[$(date +%H:%M:%S)] Call active -> routed uplink (#$SO_ID) -> easyeffects_source"
+    fi
+
+    if [ "$RECORD" = "1" ]; then
+      STAMP=$(date +%Y%m%d_%H%M%S)
+      DIR="$HOME/Calls"
+      mkdir -p "$DIR"
+      ME_WAV="$DIR/call_${STAMP}_me.wav"
+      CAL_WAV="$DIR/call_${STAMP}_caller.wav"
+      FULL_WAV="$DIR/call_${STAMP}_full.wav"
+      echo "Recording -> $DIR/call_${STAMP}_*.wav"
+      pw-record --target easyeffects_source --channels=1 --rate=16000 --format=s16 "$ME_WAV" &
+      P1=$!
+      pw-record --target "$BLUEZ_IN" --channels=1 --rate=16000 --format=s16 "$CAL_WAV" &
+      P2=$!
+      while pw-link -io 2>/dev/null | grep -q "$BLUEZ_OUT"; do
+        sleep 1
+      done
+      kill -INT "$P1" "$P2" 2>/dev/null || true
+      wait "$P1" "$P2" 2>/dev/null || true
+      if command -v ffmpeg >/dev/null 2>&1 && [ -f "$ME_WAV" ] && [ -f "$CAL_WAV" ]; then
+        ffmpeg -y -i "$ME_WAV" -i "$CAL_WAV" -filter_complex "amix=inputs=2:duration=longest" "$FULL_WAV" >/dev/null 2>&1 || true
+        echo "[$(date +%H:%M:%S)] Call ended. Merged -> $FULL_WAV"
+      else
+        echo "[$(date +%H:%M:%S)] Call ended. Recordings saved in $DIR/"
+      fi
+    else
+      while pw-link -io 2>/dev/null | grep -q "$BLUEZ_OUT"; do
+        sleep 1
+      done
+      echo "[$(date +%H:%M:%S)] Call ended. Waiting for next call..."
+    fi
+  fi
+  sleep 1
+done
