@@ -1,112 +1,140 @@
-# voxline — مغير الصوت للمكالمات الهاتفية عبر البلوتوث (Linux)
+# voxline
 
-مشروع عملي يتيح لك **تغيير صوتك لحظياً أثناء المكالمات الهاتفية العادية (SIM) ومكالمات واتساب وتليجرام** على أي هاتف أندرويد أو آيفون **بدون روت وبدون كابلات**، عبر ربط اللابتوب بالهاتف كـ **سماعة وميكروفون بلوتوث (`HFP-HF`)** وتمرير الصوت عبر **`EasyEffects`** و**`PipeWire`**.
+**Real-time Bluetooth HFP voice-changer console (TUI + CLI) for Linux phone calls — no root, no cables.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-a6e3a1.svg)](LICENSE)
+[![Platform: Linux](https://img.shields.io/badge/Platform-Linux%20%7C%20PipeWire-74c7ec.svg)](#requirements)
+[![UI: Python curses](https://img.shields.io/badge/UI-Python%20curses-f9e2af.svg)](#usage)
+
+![voxline studio console preview](assets/preview.svg)
 
 ---
 
-## مخطط مسار الصوت
+[English](#english) • [العربية](#العربية)
 
-```mermaid
-flowchart LR
-  MIC["ميكروفون اللابتوب (ALC236)"] -->|FL فقط — منع إلغاء القنوات| FIXED["mic_fixed_mono"]
-  FIXED --> EE["EasyEffects (RNNoise / Pitch / Filter / Compressor / Reverb)"]
-  EE --> SRC["easyeffects_source"]
-  SRC -->|Bluetooth HFP / CVSD 8kHz| PHONE["الهاتف"]
-  PHONE -->|صوت المتصل| SPK["سماعة اللابتوب"]
+---
+
+<a id="english"></a>
+
+## English
+
+`voxline` turns your Linux PC into a live **Bluetooth Hands-Free (`HFP-HF`)** audio bridge for any Android or iPhone. Route **cellular SIM, WhatsApp, or Telegram calls** through **PipeWire + EasyEffects** and change your voice live from a full-screen terminal studio console.
+
+### Highlights
+
+- **Full-screen responsive TUI (`voxline`)** — fits `80×24` natively and expands edge-to-edge on any terminal size.
+- **Non-blocking engine** — background `dconf` write queue, async Bluetooth polling, and background `ffmpeg` call merging.
+- **Dual reactive pixel-art avatars** (`16×8`) with 3-tier lip-sync, natural eye-blink, animated radio waves, caller headset, and `[MUTED]` overlay.
+- **Studio VU meters** with green/yellow/red zoning, ballistic smoothing, peak-hold ticks, clip latch, and live `TX`/`RX` scrolling waveforms.
+- **Live Signal Chain strip** (`MIC ─► RNN ─► PIT ─► CMP ─► RAD ─► ROOM ─► BT`) reflecting bypassed/active effects in real time.
+- **12 voice presets** (`1–9`, `0`, `[`/`]`), live `Pitch` (`-12..+12 st`) & `Gain` (`-6..+10 dB`) faders, independent `Reverb` / `Radio` / `RNNoise` / `Monitor` toggles.
+- **Instant `[SPACE]` Mic Mute** (safely restores unmuted state on exit) & dual-track call recording auto-merged to `~/Calls/`.
+- **Fast CLI (`voxline-cli`)** with auto Bluetooth MAC detection, `doctor` health check, and `PHONE_MAC` env override.
+
+### Requirements
+
+- **OS / Audio:** Linux with `PipeWire`, `WirePlumber`, and `pipewire-pulse`
+- **Bluetooth:** `bluez`, `libspa-0.2-bluetooth`
+- **CLI tools:** `python3`, `easyeffects`, `dconf`, `pw-cat`, `pw-record`, `pw-loopback`, `pw-link`, `pactl`, `amixer`, `bluetoothctl`
+- **LV2 plugins:** `lsp-plugins-lv2`, `mda-lv2`, `zam-plugins`, `librubberband2`, `libsoundtouch1`
+- **Optional:** `ffmpeg` (auto-merges dual-track call recordings)
+- **Terminal:** UTF-8 + ANSI colors (`72×22` minimum, `80×24+` recommended)
+
+### Quick Install
+
+```bash
+git clone https://github.com/0s-a/voxline.git
+cd voxline
+chmod +x install.sh
+./install.sh
+sudo systemctl enable --now bluetooth
+voxline-cli doctor
 ```
 
----
+> Use `./install.sh --no-restart` to skip restarting PipeWire/WirePlumber, or `./install.sh --uninstall` to remove symlinks and config files.
 
-## هيكل المشروع
+### Usage
+
+```bash
+voxline                 # Launch full-screen interactive console
+voxline-cli list        # Show CLI presets (1–7)
+voxline-cli doctor      # Check dependencies, services & audio nodes
+voxline-cli 1           # Activate 'boss' mode & auto-route live calls
+voxline-cli 2 --record  # Activate 'deep' mode & record/merge both tracks
+voxline-cli 4 --only    # Switch mode immediately during an active call
+PHONE_MAC="AA:BB:..." voxline-cli 1  # Optional explicit phone MAC
+```
+
+| Key | Action |
+|---|---|
+| `1–9`, `0` / `[` `]` | Jump to or cycle all 12 voice presets |
+| `←` / `→` (`-` / `+`) | Live Pitch (`-12.0` to `+12.0 st`) |
+| `↑` / `↓` | Live Output Gain (`-6.0` to `+10.0 dB`) |
+| `z` | Reset Pitch & Gain to current preset defaults |
+| `SPACE` | Instant mic Mute (auto-restored on exit) |
+| `v` | Cycle Reverb (`OFF` → `ROOM` → `HALL` → `CAVE`) |
+| `f` / `n` / `m` | Toggle Radio filter / RNNoise denoise / Live Monitor |
+| `r` | Start / stop dual-track recording (`~/Calls/`) |
+| `c` | Reconnect Bluetooth phone (`audio-gateway`) |
+| `?` / `h` | Open full keyboard shortcut overlay |
+| `q` | Clean quit |
+
+### Project Structure
 
 ```text
 voxline/
-├── README.md                     # التوثيق الكامل
-├── .gitignore                    # استثناء الملفات المؤقتة والتسجيلات
-├── install.sh                    # فحص المتطلبات + تثبيت الإعدادات + ربط (Symlink) الأدوات
+├── assets/preview.svg           # Authentic SVG terminal preview
 ├── bin/
-│   ├── voxline                   # الواجهة التفاعلية الكاملة v4 (ملء الشاشة، 12 وضعاً، موجات حيّة)
-│   └── voxline-cli               # أداة CLI السريعة (7 أوضاع، تسجيل مع دمج تلقائي، فحص doctor)
-└── config/
-    ├── 51-bluez-hfp.conf         # إعداد WirePlumber لتفعيل HFP-HF و CVSD
-    └── 60-mic-mono-fix.conf      # إصلاح عكس قطبية الميكروفون الداخلي (FL فقط)
+│   ├── voxline                  # Full-screen Python curses console (v4)
+│   └── voxline-cli              # Fast Bash CLI + doctor + recording
+├── config/
+│   ├── 51-bluez-hfp.conf        # WirePlumber HFP-HF + CVSD 8kHz config
+│   └── 60-mic-mono-fix.conf     # Mono FL-only capture (fixes phase cancel)
+├── install.sh                   # Dependency check + config copy + symlinks
+├── LICENSE                      # MIT License
+└── README.md
+```
+
+### Signal Path
+
+```mermaid
+flowchart LR
+  MIC["Laptop Mic (ALC236)"] -->|FL only — fix phase invert| FIXED["mic_fixed_mono"]
+  FIXED --> EE["EasyEffects (RNNoise / Pitch / Filter / Comp / Reverb)"]
+  EE --> SRC["easyeffects_source"]
+  SRC -->|Bluetooth HFP / CVSD 8kHz| PHONE["Phone"]
+  PHONE -->|Caller audio| SPK["Speakers / Headphones"]
 ```
 
 ---
 
-## المتطلبات
+<a id="العربية"></a>
 
-| المكون | التفصيل |
-|---|---|
-| النظام | Linux مع `PipeWire` + `WirePlumber` + `pipewire-pulse` |
-| البلوتوث | `bluez` + `libspa-0.2-bluetooth` |
-| أدوات أساسية | `python3`, `easyeffects`, `dconf`, `pw-cat`, `pw-record`, `pw-loopback`, `pw-link`, `pactl`, `amixer`, `bluetoothctl` |
-| إضافات الصوت | `lsp-plugins-lv2`, `mda-lv2`, `zam-plugins`, `librubberband2`, `libsoundtouch1` |
-| اختياري | `ffmpeg` (لدمج مساري المكالمة المسجلة تلقائياً في ملف واحد) |
-| الطرفية | دعم UTF-8 وألوان ANSI (أدنى مقاس `72×22`، تتوسع تلقائياً لملء الشاشة) |
+## العربية
 
----
+**`voxline`** أداة عملية تحوّل جهاز Linux الخاص بك إلى **جسر صوتي بلوتوث (`HFP-HF`)** يتيح لك تغيير صوتك لحظياً أثناء **المكالمات الهاتفية العادية (SIM) ومكالمات واتساب وتليجرام** على أي هاتف أندرويد أو آيفون **بدون روت وبدون كابلات**، عبر **`PipeWire`** و**`EasyEffects`**.
 
-## التثبيت وإلغاء التثبيت
+### أبرز المميزات
+- **واجهة طرفية كاملة (`voxline`):** تعمل على المقاس القياسي `80×24` وتتوسع تلقائياً لملء أي شاشة.
+- **معمارية غير حاجزة:** معالجة خلفية لـ `dconf`، مراقبة البلوتوث والمكالمات، ودمج التسجيلات عبر `ffmpeg`.
+- **شخصيات بكسلات تفاعلية (`16×8`)** مع مزامنة شفاه من 3 مستويات، رمش تلقائي، موجات راديو متحركة، وحالة كتم (`[MUTED]`).
+- **عدادات VU احترافية** (أخضر/أصفر/أحمر) مع مؤشر `Peak-Hold` وتثبيت `CLIP!` وموجات `TX`/`RX` متحركة.
+- **12 وضعاً صوتياً**، تحكم حيّ في `Pitch` و`Gain`، أزرار مستقلة لـ `Reverb` / `Radio` / `RNNoise` / `Monitor`، **كتم فوري بـ `SPACE`**، وتسجيل مزدوج المسار يُدمج تلقائياً في `~/Calls/`.
+- **أداة سطر أوامر سريعة (`voxline-cli`)** مع اكتشاف تلقائي للهاتف وأمر الفحص `voxline-cli doctor`.
+
+### التثبيت والتشغيل السريع
 
 ```bash
-# التثبيت الكامل (مع إعادة تحميل PipeWire/WirePlumber)
+git clone https://github.com/0s-a/voxline.git
+cd voxline
 chmod +x install.sh
 ./install.sh
-
-# التثبيت بدون إعادة تشغيل خدمات الصوت
-./install.sh --no-restart
-
-# فحص جاهزية النظام
+sudo systemctl enable --now bluetooth
 voxline-cli doctor
-
-# إزالة الروابط وملفات الإعداد عند الحاجة
-./install.sh --uninstall
-```
-
-> يتم إنشاء **روابط رمزية (Symlinks)** داخل `~/.local/bin/` تشير مباشرةً إلى ملفات `bin/` داخل المشروع، بحيث أي تعديل مستقبلي ينعكس فوراً.
-
----
-
-## الاستخدام
-
-### 1. الواجهة التفاعلية الكاملة (`voxline`)
-
-```bash
 voxline
 ```
 
-| الاختصار | الوظيفة |
-|---|---|
-| `1` – `9`, `0` | التبديل الفوري بين الأوضاع الصوتية |
-| `[` / `]` | التنقل السابق / التالي بين الـ **12 وضعاً** |
-| `←` / `→` أو `-` / `+` | تعديل درجة الصوت (`Pitch` من `-12` إلى `+12` نصف نغمة) |
-| `↑` / `↓` | رفع/خفض مستوى الخرج (`Gain` من `-6` إلى `+10 dB`) |
-| `z` | إعادة ضبط `Pitch/Gain` لقيم الوضع الحالي |
-| `SPACE` | **كتم فوري للمايك** (تتم استعادة الصوت تلقائياً عند الخروج) |
-| `v` | تدوير الصدى (`OFF` → `ROOM` → `HALL` → `CAVE`) |
-| `f` | تشغيل/إيقاف فلتر الراديو (`Band-pass 1.4 kHz`) |
-| `n` | تشغيل/إيقاف عزل الضجيج (`RNNoise`) |
-| `m` | تشغيل/إيقاف السماع المباشر (`Monitor` — يُنصح بسماعة أذن) |
-| `r` | بدء/إيقاف تسجيل المسارين مع دمج تلقائي داخل `~/Calls/` |
-| `c` | إعادة ربط الهاتف عبر البلوتوث |
-| `?` / `h` | فتح/إغلاق نافذة المساعدة لكل الاختصارات |
-| `q` | خروج نظيف وإيقاف المراقبة/التسجيل |
-
-### 2. أداة سطر الأوامر (`voxline-cli`)
-
-```bash
-voxline-cli list            # عرض الأوضاع (1–7)
-voxline-cli doctor          # فحص النظام والبلوتوث والصوت
-voxline-cli 1               # تشغيل وضع boss مع مراقبة المكالمة
-voxline-cli 2 --record      # تشغيل وضع deep مع تسجيل ودمج الطرفين
-voxline-cli 4 --only        # تغيير الوضع فوراً أثناء مكالمة شغالة
-PHONE_MAC="AA:BB:..." voxline-cli 1  # تحديد هاتف معين يدوياً (اختياري)
-```
-
----
-
-## المشاكل التقنية التي تم اكتشافها وحلّها
+### المشاكل التقنية التي تم حلّها
 
 | المشكلة | السبب الفعلي | الحل |
 |---|---|---|
@@ -116,8 +144,12 @@ PHONE_MAC="AA:BB:..." voxline-cli 1  # تحديد هاتف معين يدوياً
 | تشويش عند رفع الكسب | تضخيم عالٍ (`Boost=3`, `Capture=63`) | ضبط `Internal Mic Boost = 1` و`Capture = 55` |
 | نسيان مسار الميكروفون في المكالمة | `WirePlumber` يحتفظ بآخر مصدر مستخدم | توجيه تلقائي إلى `easyeffects_source` في `voxline` و`voxline-cli` |
 
+### رسائل واتساب الصوتية
+- **WhatsApp Web:** يعمل مباشرة بصوتك المعدّل بجودة `48kHz` لأن `easyeffects_source` هو الميكروفون الافتراضي للكمبيوتر.
+- **أندرويد:** تطبيق واتساب يستخدم غالباً المايك الداخلي للرسائل الصوتية، ويوجه البلوتوث للمكالمات فقط.
+
 ---
 
-## رسائل واتساب الصوتية
-* **WhatsApp Web:** يعمل مباشرة بصوتك المعدّل بجودة `48kHz` لأن `easyeffects_source` هو الميكروفون الافتراضي للكمبيوتر.
-* **أندرويد:** تطبيق واتساب يستخدم غالباً المايك الداخلي للرسائل الصوتية، ويوجه البلوتوث للمكالمات فقط.
+## License
+
+Released under the [MIT License](LICENSE).
