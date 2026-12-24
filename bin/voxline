@@ -12,6 +12,7 @@ voxline v4: Broadcast-Grade Terminal Audio Console for Bluetooth Calls
 
 import curses
 from collections import deque
+import json
 import math
 import os
 import queue
@@ -19,12 +20,18 @@ import re
 import signal
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from datetime import datetime
 
+VERSION = "1.0.0"
 DEFAULT_PHONE_MAC = os.environ.get("PHONE_MAC", "").strip().upper()
 EE_IN = "/com/github/wwmm/easyeffects/streaminputs"
+CONFIG_DIR = os.path.expanduser("~/.config/voxline")
+PRESETS_FILE = os.path.join(CONFIG_DIR, "presets.json")
+SOUNDS_DIR = os.path.join(CONFIG_DIR, "sounds")
+CALLS_DIR = os.path.expanduser("~/Calls")
 
 # (name, subtitle, pitch, gain, default_reverb_idx, default_radio, avatar_style)
 MODES = [
@@ -98,6 +105,22 @@ def detect_bt_device():
                         name = alias[:14]
                     break
     return mac, name, connected
+
+
+def list_paired_devices():
+    """Return list of (mac, name) for paired Bluetooth devices."""
+    res = run_quiet(["bluetoothctl", "devices", "Paired"], timeout=2.5)
+    if not res or res.returncode != 0:
+        res = run_quiet(["bluetoothctl", "devices"], timeout=2.5)
+    devices = []
+    if res and res.returncode == 0:
+        for line in res.stdout.splitlines():
+            m = re.match(r"Device\s+([0-9A-Fa-f:]{17})\s+(.*)", line.strip())
+            if m:
+                mac = m.group(1).upper()
+                name = m.group(2).strip() or mac[-5:]
+                devices.append((mac, name[:28]))
+    return devices
 
 
 def pixel_avatar(style, talk_tier=0, radio=False, blink=False, muted=False, frame=0, caller=False):
@@ -409,8 +432,22 @@ class VoiceController:
         self.reverb_idx = 1  # ROOM
         self.radio = False
         self.denoise = False
+        self.gate = False
+        self.limiter = True
         self.muted = False
         self._was_muted_on_start = False
+
+        self.custom_presets = self._load_custom_presets()
+        self.testing = False
+        self.play_proc = None
+        self.playing_file = None
+        self.sfx_proc = None
+
+        self.overlay = None  # None | "help" | "calls" | "bt"
+        self.calls_list = []
+        self.calls_idx = 0
+        self.bt_list = []
+        self.bt_idx = 0
 
         self.phone_mac = DEFAULT_PHONE_MAC
         self.phone_name = "PHONE"
@@ -472,16 +509,45 @@ class VoiceController:
         plugins = dconf_read("plugins", "")
         self.denoise = "rnnoise#0" in plugins
         self.radio = "filter#0" in plugins
+        self.gate = "gate#0" in plugins
         res = run_quiet(["pactl", "get-source-mute", "easyeffects_source"], timeout=1.5)
         if res and res.returncode == 0 and "yes" in res.stdout.lower():
             self.muted = True
             self._was_muted_on_start = True
+
+    def _load_custom_presets(self):
+        try:
+            with open(PRESETS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def save_custom_preset(self):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        name = self._mode()[0]
+        self.custom_presets[str(self.mode_idx)] = {
+            "pitch": self.pitch,
+            "output_gain": self.output_gain,
+            "reverb_idx": self.reverb_idx,
+            "radio": self.radio,
+            "denoise": self.denoise,
+            "gate": self.gate,
+        }
+        try:
+            with open(PRESETS_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.custom_presets, f, indent=2)
+            self.set_msg(f"Saved custom tuning for '{name.upper()}' -> presets.json", "OK")
+        except Exception:
+            self.set_msg("Failed to save custom preset.", "ERR")
 
     def _mode(self):
         return MODES[self.mode_idx]
 
     def _plugin_list(self):
         plugins = []
+        if self.gate:
+            plugins.append("gate#0")
         if self.denoise:
             plugins.append("rnnoise#0")
         if abs(self.pitch) > 0.01 or self._mode()[0] != "clean":
@@ -491,6 +557,8 @@ class VoiceController:
         plugins.append("compressor#0")
         if self.reverb_idx > 0:
             plugins.append("reverb#0")
+        if self.limiter:
+            plugins.append("limiter#0")
         return plugins
 
     def _sync_plugins(self):
@@ -594,13 +662,24 @@ class VoiceController:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def apply_mode_index(self, idx):
+    def apply_mode_index(self, idx, ignore_custom=False):
         self.mode_idx = idx % len(MODES)
         name, subtitle, pitch, gain, rev_idx, use_radio, _style = self._mode()
-        self.pitch = pitch
-        self.output_gain = gain
-        self.reverb_idx = rev_idx
-        self.radio = use_radio
+        custom = None if ignore_custom else self.custom_presets.get(str(self.mode_idx))
+        if isinstance(custom, dict):
+            self.pitch = float(custom.get("pitch", pitch))
+            self.output_gain = float(custom.get("output_gain", gain))
+            self.reverb_idx = int(custom.get("reverb_idx", rev_idx)) % len(REVERBS)
+            self.radio = bool(custom.get("radio", use_radio))
+            self.denoise = bool(custom.get("denoise", self.denoise))
+            self.gate = bool(custom.get("gate", self.gate))
+            tag = " [CUSTOM]"
+        else:
+            self.pitch = pitch
+            self.output_gain = gain
+            self.reverb_idx = rev_idx
+            self.radio = use_radio
+            tag = ""
 
         pairs = [
             ("input-device", "'mic_fixed_mono'"),
@@ -618,16 +697,25 @@ class VoiceController:
             ("compressor/0/release", "120.0"),
             ("compressor/0/makeup", "4.0"),
             ("compressor/0/bypass", "false"),
+            ("limiter/0/limit", "-1.0"),
+            ("limiter/0/bypass", "false"),
         ]
+        if self.gate:
+            pairs.extend([
+                ("gate/0/curve-threshold", "-38.0"),
+                ("gate/0/reduction", "-24.0"),
+                ("gate/0/bypass", "false"),
+            ])
         pairs.extend(self._reverb_pairs())
         if self.radio:
             pairs.extend(self._radio_pairs())
         pairs.append(("plugins", "[" + ", ".join(f"'{p}'" for p in self._plugin_list()) + "]"))
         self.dsp.write_many(pairs)
-        self.set_msg(f"Preset -> {name.upper()} ({subtitle}) | {self.pitch:+.1f} st", "OK")
+        self.set_msg(f"Preset -> {name.upper()}{tag} ({subtitle}) | {self.pitch:+.1f} st", "OK")
 
     def reset_preset_values(self):
-        self.apply_mode_index(self.mode_idx)
+        self.custom_presets.pop(str(self.mode_idx), None)
+        self.apply_mode_index(self.mode_idx, ignore_custom=True)
         self.set_msg(f"Reset {self._mode()[0].upper()} to factory defaults.", "INFO")
 
     def _reverb_pairs(self):
@@ -672,6 +760,123 @@ class VoiceController:
             ("plugins", "[" + ", ".join(f"'{p}'" for p in self._plugin_list()) + "]"),
         ])
         self.set_msg(f"RNNoise Denoise -> {'ON' if self.denoise else 'OFF'}", "INFO")
+
+    def toggle_gate(self):
+        self.gate = not self.gate
+        pairs = []
+        if self.gate:
+            pairs.extend([
+                ("gate/0/curve-threshold", "-38.0"),
+                ("gate/0/reduction", "-24.0"),
+                ("gate/0/bypass", "false"),
+            ])
+        pairs.append(("plugins", "[" + ", ".join(f"'{p}'" for p in self._plugin_list()) + "]"))
+        self.dsp.write_many(pairs)
+        self.set_msg(f"Noise Gate -> {'ON' if self.gate else 'OFF'}", "INFO")
+
+    def run_self_test(self):
+        if self.testing:
+            return
+        self.testing = True
+        self.set_msg("SELF-TEST: Speak for 3 seconds...", "WARN")
+
+        def _worker():
+            tmp = None
+            try:
+                fd, tmp = tempfile.mkstemp(prefix="voxline_test_", suffix=".wav")
+                os.close(fd)
+                proc = subprocess.Popen(
+                    ["pw-record", "--target", "easyeffects_source", "--channels=1", "--rate=16000", "--format=s16", tmp],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                time.sleep(3.0)
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    proc.kill()
+                self.set_msg("SELF-TEST: Playing back processed voice...", "OK")
+                play = subprocess.Popen(["pw-play", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                play.wait(timeout=5)
+                self.set_msg("SELF-TEST complete.", "OK")
+            except Exception:
+                self.set_msg("SELF-TEST failed — check audio engine.", "ERR")
+            finally:
+                if tmp and os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                self.testing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def open_calls_browser(self):
+        os.makedirs(CALLS_DIR, exist_ok=True)
+        files = []
+        for fn in os.listdir(CALLS_DIR):
+            if fn.lower().endswith((".wav", ".ogg", ".mp3", ".flac")):
+                fp = os.path.join(CALLS_DIR, fn)
+                try:
+                    st = os.stat(fp)
+                    files.append((st.st_mtime, fn, fp, st.st_size))
+                except OSError:
+                    continue
+        files.sort(reverse=True)
+        self.calls_list = files[:12]
+        self.calls_idx = 0
+        self.overlay = "calls"
+
+    def toggle_play_call(self, path=None):
+        if self.play_proc and self.play_proc.poll() is None:
+            self.play_proc.terminate()
+            self.play_proc = None
+            prev = self.playing_file
+            self.playing_file = None
+            if path is None or path == prev:
+                self.set_msg("Playback stopped.", "INFO")
+                return
+        if not path or not os.path.exists(path):
+            return
+        try:
+            self.play_proc = subprocess.Popen(["pw-play", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.playing_file = path
+            self.set_msg(f"Playing -> {os.path.basename(path)}", "OK")
+        except Exception:
+            self.set_msg("Failed to play recording (pw-play).", "ERR")
+
+    def open_bt_picker(self):
+        devices = list_paired_devices()
+        if len(devices) == 0:
+            self.connect_phone()
+            return
+        if len(devices) == 1:
+            self.phone_mac = devices[0][0]
+            self.phone_name = devices[0][1]
+            self.connect_phone()
+            return
+        self.bt_list = devices
+        self.bt_idx = 0
+        self.overlay = "bt"
+
+    def play_soundboard(self, slot_idx):
+        os.makedirs(SOUNDS_DIR, exist_ok=True)
+        clips = sorted(
+            os.path.join(SOUNDS_DIR, f)
+            for f in os.listdir(SOUNDS_DIR)
+            if f.lower().endswith((".wav", ".ogg", ".mp3", ".flac"))
+        )
+        if slot_idx >= len(clips):
+            self.set_msg(f"Soundboard F{slot_idx + 1} empty — drop audio in ~/.config/voxline/sounds/", "WARN")
+            return
+        clip = clips[slot_idx]
+        if self.sfx_proc and self.sfx_proc.poll() is None:
+            self.sfx_proc.terminate()
+        try:
+            self.sfx_proc = subprocess.Popen(["pw-play", clip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.set_msg(f"SFX F{slot_idx + 1} -> {os.path.basename(clip)}", "OK")
+        except Exception:
+            self.set_msg("Failed to play soundboard clip.", "ERR")
 
     def toggle_mute(self):
         self.muted = not self.muted
@@ -810,6 +1015,9 @@ class VoiceController:
         self.me_meter.stop()
         self.caller_meter.stop()
         self.stop_monitor()
+        for proc in (self.play_proc, self.sfx_proc):
+            if proc and proc.poll() is None:
+                proc.terminate()
         if self.is_recording():
             self.stop_record()
         # Safety: restore unmuted mic if we muted it during this session
@@ -883,31 +1091,30 @@ def draw_fader(stdscr, y, x, val, vmin, vmax, zero_val, width, attr_active, attr
 
 def draw_help_overlay(stdscr, c_cyan, c_green, c_yellow, c_white):
     h, w = stdscr.getmaxyx()
-    bw = min(66, w - 4)
-    bh = min(18, h - 4)
+    bw = min(68, w - 4)
+    bh = min(21, h - 2)
     y0 = max(1, (h - bh) // 2)
     x0 = max(2, (w - bw) // 2)
-    # Clear box interior
     blank = " " * (bw - 2)
     for row in range(y0 + 1, y0 + bh - 1):
         try:
             stdscr.addstr(row, x0 + 1, blank, c_white)
         except curses.error:
             pass
-    draw_box(stdscr, y0, x0, bh, bw, "KEYBOARD SHORTCUTS  //  [?] or [ESC] to close", c_cyan, double=True)
+    draw_box(stdscr, y0, x0, bh, bw, f"VOXLINE v{VERSION}  //  SHORTCUTS  ([?]/[ESC] close)", c_cyan, double=True)
     rows = [
-        ("1 - 9, 0",       "Jump directly to voice preset"),
-        ("[ / ]",          "Cycle previous / next preset (12 total)"),
+        ("1 - 9, 0 / [/]", "Jump to or cycle all 12 voice presets"),
         ("← / →  (- / +)", "Live Pitch shift (-12.0 to +12.0 st, step 0.5)"),
         ("↑ / ↓",          "Live Output Gain (-6.0 to +10.0 dB, step 1.0)"),
-        ("z",              "Reset Pitch & Gain to current preset defaults"),
+        ("s / z",          "Save custom preset / Reset to factory default"),
         ("SPACE",          "Instant MIC MUTE toggle (safe unmute on exit)"),
-        ("v",              "Cycle Reverb stage: OFF → ROOM → HALL → CAVE"),
-        ("f",              "Toggle Radio Band-pass filter (1.4 kHz)"),
-        ("n",              "Toggle RNNoise AI background noise suppression"),
-        ("m",              "Toggle Live Monitor (use headphones!)"),
-        ("r",              "Start / Stop dual-track REC (auto-merge -> ~/Calls)"),
-        ("c",              "Reconnect phone Bluetooth (audio-gateway)"),
+        ("v / f",          "Cycle Reverb (OFF/ROOM/HALL/CAVE) / Radio filter"),
+        ("n / g",          "Toggle RNNoise denoise / Noise Gate"),
+        ("m / t",          "Live Monitor (headphones!) / 3s voice self-test"),
+        ("r",              "Start / Stop dual-track REC (auto-merge ~/Calls)"),
+        ("p",              "Browse & play saved recordings in ~/Calls/"),
+        ("F1 - F4",        "Soundboard clips (~/.config/voxline/sounds/)"),
+        ("c",              "Bluetooth device picker / reconnect"),
         ("q",              "Clean quit (stops REC/MON & restores mic)"),
     ]
     for i, (key, desc) in enumerate(rows):
@@ -916,6 +1123,64 @@ def draw_help_overlay(stdscr, c_cyan, c_green, c_yellow, c_white):
         try:
             stdscr.addstr(y0 + 2 + i, x0 + 3, f"{key:<16}", c_yellow | curses.A_BOLD)
             stdscr.addstr(y0 + 2 + i, x0 + 20, desc[: bw - 22], c_white)
+        except curses.error:
+            pass
+
+
+def draw_calls_overlay(stdscr, ctrl, c_cyan, c_green, c_yellow, c_white):
+    h, w = stdscr.getmaxyx()
+    bw = min(68, w - 4)
+    bh = min(16, h - 4)
+    y0 = max(1, (h - bh) // 2)
+    x0 = max(2, (w - bw) // 2)
+    blank = " " * (bw - 2)
+    for row in range(y0 + 1, y0 + bh - 1):
+        try:
+            stdscr.addstr(row, x0 + 1, blank, c_white)
+        except curses.error:
+            pass
+    draw_box(stdscr, y0, x0, bh, bw, "RECORDINGS  ~/Calls/  (Enter Play | ESC Close)", c_cyan, double=True)
+    if not ctrl.calls_list:
+        try:
+            stdscr.addstr(y0 + 3, x0 + 4, "No recordings found yet. Press [r] to record!", c_yellow)
+        except curses.error:
+            pass
+        return
+    for i, (_mtime, fn, fp, sz) in enumerate(ctrl.calls_list):
+        if y0 + 2 + i >= y0 + bh - 1:
+            break
+        kb = max(1, sz // 1024)
+        playing = ctrl.playing_file == fp and ctrl.play_proc and ctrl.play_proc.poll() is None
+        mark = "♪" if playing else ("▶" if i == ctrl.calls_idx else " ")
+        line = f"{mark} {fn[: bw - 16]:<{bw - 16}} {kb:>6} KB"
+        attr = (c_green | curses.A_BOLD | curses.A_REVERSE) if i == ctrl.calls_idx else (c_cyan if playing else c_white)
+        try:
+            stdscr.addstr(y0 + 2 + i, x0 + 2, line[: bw - 4], attr)
+        except curses.error:
+            pass
+
+
+def draw_bt_overlay(stdscr, ctrl, c_cyan, c_green, c_yellow, c_white):
+    h, w = stdscr.getmaxyx()
+    bw = min(58, w - 4)
+    bh = min(12, max(6, len(ctrl.bt_list) + 4))
+    y0 = max(1, (h - bh) // 2)
+    x0 = max(2, (w - bw) // 2)
+    blank = " " * (bw - 2)
+    for row in range(y0 + 1, y0 + bh - 1):
+        try:
+            stdscr.addstr(row, x0 + 1, blank, c_white)
+        except curses.error:
+            pass
+    draw_box(stdscr, y0, x0, bh, bw, "SELECT BLUETOOTH DEVICE  (Enter Connect)", c_cyan, double=True)
+    for i, (mac, name) in enumerate(ctrl.bt_list):
+        if y0 + 2 + i >= y0 + bh - 1:
+            break
+        mark = "▶" if i == ctrl.bt_idx else " "
+        line = f"{mark} {name:<24} {mac}"
+        attr = (c_green | curses.A_BOLD | curses.A_REVERSE) if i == ctrl.bt_idx else c_white
+        try:
+            stdscr.addstr(y0 + 2 + i, x0 + 2, line[: bw - 4], attr)
         except curses.error:
             pass
 
@@ -1108,9 +1373,9 @@ def draw_ui(stdscr, ctrl):
     bx = mid_x + max(2, (mid_w - len(bridge)) // 2)
     put(bridge_y, bx, bridge, b_col)
 
-    hint = "←→ Pitch  ↑↓ Gain  z Reset  SPC Mute"
+    hint = "←→ Pitch  ↑↓ Gain  g Gate  s Save  t Test"
     if len(hint) > mid_w - 4:
-        hint = "←→ Pitch  ↑↓ Gain  z Reset"
+        hint = "←→ Pitch  ↑↓ Gain  g Gate"
     hx = mid_x + max(2, (mid_w - len(hint)) // 2)
     put(y_main + box_h - 2, hx, hint, c_cyan | curses.A_DIM)
 
@@ -1130,11 +1395,13 @@ def draw_ui(stdscr, ctrl):
     y_chain = y_main + box_h
     nodes = [
         ("MIC", True, c_red if ctrl.muted else c_green),
+        ("GAT", ctrl.gate, c_cyan),
         ("RNN", ctrl.denoise, c_green),
         (f"PIT {ctrl.pitch:+.1f}", abs(ctrl.pitch) > 0.01 or mode_name != "clean", c_yellow),
         ("CMP", True, c_cyan),
         ("RAD", ctrl.radio, c_cyan),
         (REVERBS[ctrl.reverb_idx][0][:4] if ctrl.reverb_idx else "REV", ctrl.reverb_idx > 0, c_magenta),
+        ("LIM", ctrl.limiter, c_yellow),
         ("BT" if ctrl.call_active else "SRC", True, c_green if ctrl.call_active else c_white),
     ]
     if chain_h == 3:
@@ -1144,7 +1411,13 @@ def draw_ui(stdscr, ctrl):
     else:
         chain_row = y_chain
         prefix = "CHAIN  "
+    if len(nodes) > 0:
+        pass
     total_chain_len = len(prefix) + sum(len(f"[{lbl}]") for lbl, _, _ in nodes) + 2 * (len(nodes) - 1)
+    if total_chain_len > top_w - 2:
+        # Compact node labels on 80-col screens
+        nodes = [(lbl.split()[0], act, col) for lbl, act, col in nodes]
+        total_chain_len = len(prefix) + sum(len(f"[{lbl}]") for lbl, _, _ in nodes) + 2 * (len(nodes) - 1)
     cx = x0 + max(1, (top_w - total_chain_len) // 2)
     if prefix:
         put(chain_row, cx, prefix, c_cyan | curses.A_DIM)
@@ -1172,7 +1445,7 @@ def draw_ui(stdscr, ctrl):
         active = (i == ctrl.mode_idx)
         qk = INV_QUICK.get(i)
         badge = f"[{qk}]" if qk else "   "
-        mark = "▶" if active else " "
+        mark = "▶" if active else ("*" if str(i) in ctrl.custom_presets else " ")
         if show_sub:
             txt = f"{mark}{badge} {mname:<9} {mpitch:+5.1f}st  {msub[: max(6, col_w - 26)]}"
         else:
@@ -1185,11 +1458,11 @@ def draw_ui(stdscr, ctrl):
 
     # === FOOTER KEYBAR (h - 2) & STATUS BAR (h - 1) ===
     y_foot = h - 2
-    keybar = "1-0 Mode  [/] ±1  ←→ Pitch  ↑↓ Gain  z Reset  SPC Mute  v Rev  f Rad  n Den  m Mon  r Rec  c BT  ? Help  q Quit"
+    keybar = "1-0 Mode  ←→ Pitch  ↑↓ Gain  SPC Mute  g Gate  t Test  s Save  p Calls  r Rec  m Mon  c BT  ? Help  q Quit"
     if len(keybar) > top_w - 2:
-        keybar = "1-0 Mode  [/] ±1  ←→ Pitch  ↑↓ Gain  SPC Mute  r Rec  m Mon  c BT  ? Help  q Quit"
+        keybar = "1-0 Mode  ←→ Pitch  ↑↓ Gain  SPC Mute  t Test  p Calls  r Rec  m Mon  ? Help  q Quit"
     if len(keybar) > top_w - 2:
-        keybar = "1-0 Mode  ←→ Pitch  ↑↓ Gain  SPC Mute  r Rec  m Mon  c BT  ? Help  q Quit"
+        keybar = "1-0 Mode  ←→ Pitch  SPC Mute  t Test  r Rec  m Mon  ? Help  q Quit"
     put(y_foot, x0 + 1, keybar, c_white | curses.A_DIM)
 
     ts, lvl, msg = ctrl.get_msg()
@@ -1198,8 +1471,12 @@ def draw_ui(stdscr, ctrl):
     put(y_foot + 1, x0 + 12, f"{lvl:<4} ", lvl_col | curses.A_BOLD)
     put(y_foot + 1, x0 + 17, msg[: max(10, top_w - 18)], lvl_col)
 
-    if ctrl.show_help:
+    if ctrl.overlay == "help":
         draw_help_overlay(stdscr, c_cyan, c_green, c_yellow, c_white)
+    elif ctrl.overlay == "calls":
+        draw_calls_overlay(stdscr, ctrl, c_cyan, c_green, c_yellow, c_white)
+    elif ctrl.overlay == "bt":
+        draw_bt_overlay(stdscr, ctrl, c_cyan, c_green, c_yellow, c_white)
 
     stdscr.refresh()
 
@@ -1231,15 +1508,49 @@ def main(stdscr):
             ch = stdscr.getch()
             if ch == -1 or ch == curses.KEY_RESIZE:
                 continue
-            if ctrl.show_help:
+            if ctrl.overlay == "help":
                 if ch in (ord("?"), ord("h"), ord("H"), 27, ord("q"), ord("Q")):
-                    ctrl.show_help = False
+                    ctrl.overlay = None
+                continue
+            if ctrl.overlay == "calls":
+                if ch in (27, ord("p"), ord("P"), ord("q"), ord("Q")):
+                    ctrl.overlay = None
+                elif ch == curses.KEY_UP and ctrl.calls_list:
+                    ctrl.calls_idx = max(0, ctrl.calls_idx - 1)
+                elif ch == curses.KEY_DOWN and ctrl.calls_list:
+                    ctrl.calls_idx = min(len(ctrl.calls_list) - 1, ctrl.calls_idx + 1)
+                elif ch in (10, 13, ord(" ")) and ctrl.calls_list:
+                    ctrl.toggle_play_call(ctrl.calls_list[ctrl.calls_idx][2])
+                continue
+            if ctrl.overlay == "bt":
+                if ch in (27, ord("c"), ord("C"), ord("q"), ord("Q")):
+                    ctrl.overlay = None
+                elif ch == curses.KEY_UP and ctrl.bt_list:
+                    ctrl.bt_idx = max(0, ctrl.bt_idx - 1)
+                elif ch == curses.KEY_DOWN and ctrl.bt_list:
+                    ctrl.bt_idx = min(len(ctrl.bt_list) - 1, ctrl.bt_idx + 1)
+                elif ch in (10, 13) and ctrl.bt_list:
+                    mac, name = ctrl.bt_list[ctrl.bt_idx]
+                    ctrl.phone_mac = mac
+                    ctrl.phone_name = name
+                    ctrl.overlay = None
+                    ctrl.connect_phone()
                 continue
 
             if ch in (ord("q"), ord("Q")):
                 break
             elif ch in (ord("?"), ord("h"), ord("H")):
-                ctrl.show_help = True
+                ctrl.overlay = "help"
+            elif ch in (ord("p"), ord("P")):
+                ctrl.open_calls_browser()
+            elif ch in (ord("t"), ord("T")):
+                ctrl.run_self_test()
+            elif ch in (ord("s"), ord("S")):
+                ctrl.save_custom_preset()
+            elif ch in (ord("g"), ord("G")):
+                ctrl.toggle_gate()
+            elif ch in (curses.KEY_F1, curses.KEY_F2, curses.KEY_F3, curses.KEY_F4):
+                ctrl.play_soundboard(ch - curses.KEY_F1)
             elif ch == ord(" "):
                 ctrl.toggle_mute()
             elif ch in (ord("z"), ord("Z")):
@@ -1269,7 +1580,7 @@ def main(stdscr):
             elif ch in (ord("r"), ord("R")):
                 ctrl.toggle_record()
             elif ch in (ord("c"), ord("C")):
-                ctrl.connect_phone()
+                ctrl.open_bt_picker()
     except KeyboardInterrupt:
         pass
     finally:

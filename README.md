@@ -3,6 +3,7 @@
 **Real-time Bluetooth HFP voice-changer console (TUI + CLI) for Linux phone calls — no root, no cables.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-a6e3a1.svg)](LICENSE)
+[![Release: v1.0.0](https://img.shields.io/badge/Release-v1.0.0-cba6f7.svg)](https://github.com/0s-a/voxline/releases/tag/v1.0.0)
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux%20%7C%20PipeWire-74c7ec.svg)](#requirements)
 [![UI: Python curses](https://img.shields.io/badge/UI-Python%20curses-f9e2af.svg)](#usage)
 
@@ -62,6 +63,8 @@ voxline-cli doctor      # Check dependencies, services & audio nodes
 voxline-cli 1           # Activate 'boss' mode & auto-route live calls
 voxline-cli 2 --record  # Activate 'deep' mode & record/merge both tracks
 voxline-cli 4 --only    # Switch mode immediately during an active call
+voxline-cli note 1 10   # Record 10s WhatsApp/Telegram OGG Opus voice note
+voxline-cli version     # Show installed version
 PHONE_MAC="AA:BB:..." voxline-cli 1  # Optional explicit phone MAC
 ```
 
@@ -70,12 +73,14 @@ PHONE_MAC="AA:BB:..." voxline-cli 1  # Optional explicit phone MAC
 | `1–9`, `0` / `[` `]` | Jump to or cycle all 12 voice presets |
 | `←` / `→` (`-` / `+`) | Live Pitch (`-12.0` to `+12.0 st`) |
 | `↑` / `↓` | Live Output Gain (`-6.0` to `+10.0 dB`) |
-| `z` | Reset Pitch & Gain to current preset defaults |
+| `z` / `s` | Reset to factory defaults / Save custom preset (`~/.config/voxline/presets.json`) |
 | `SPACE` | Instant mic Mute (auto-restored on exit) |
 | `v` | Cycle Reverb (`OFF` → `ROOM` → `HALL` → `CAVE`) |
-| `f` / `n` / `m` | Toggle Radio filter / RNNoise denoise / Live Monitor |
-| `r` | Start / stop dual-track recording (`~/Calls/`) |
-| `c` | Reconnect Bluetooth phone (`audio-gateway`) |
+| `f` / `n` / `g` / `m` | Toggle Radio / RNNoise / Noise Gate / Live Monitor |
+| `t` | 3-second voice self-test (records & plays back) |
+| `r` / `p` | Record dual-track (`~/Calls/`) / Browse & play recordings |
+| `F1–F4` | Soundboard clips (`~/.config/voxline/sounds/`) |
+| `c` | Bluetooth device picker / reconnect (`audio-gateway`) |
 | `?` / `h` | Open full keyboard shortcut overlay |
 | `q` | Clean quit |
 

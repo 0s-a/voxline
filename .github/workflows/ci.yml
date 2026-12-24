@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check shell scripts syntax
+        run: |
+          bash -n install.sh
+          bash -n bin/voxline-cli
+
+      - name: Compile Python TUI
+        run: python3 -m py_compile bin/voxline
+
+      - name: Verify avatar matrix and multi-size TUI rendering
+        run: |
+          python3 - <<'PY'
+          import curses, importlib.machinery, importlib.util, time
+
+          loader = importlib.machinery.SourceFileLoader("voxline", "bin/voxline")
+          spec = importlib.util.spec_from_loader(loader.name, loader)
+          vl = importlib.util.module_from_spec(spec)
+          loader.exec_module(vl)
+
+          # 240/240 avatar width & height check
+          count = 0
+          for style in ("monster", "boss", "high", "cool", "normal"):
+              for talk in (0, 1, 2):
+                  for radio in (False, True):
+                      for blink in (False, True):
+                          for muted in (False, True):
+                              for caller in (False, True):
+                                  lines = vl.pixel_avatar(style, talk, radio, blink, muted, frame=7, caller=caller)
+                                  assert len(lines) == 8
+                                  for ln in lines:
+                                      assert len(ln) == 16, f"width={len(ln)} for {ln!r}"
+                                  count += 1
+          print(f"Avatar matrix passed: {count}/{count}")
+
+          # Render smoke tests across sizes and overlays
+          curses.color_pair = lambda n: n * 256
+          class FakeScr:
+              def __init__(self, h, w):
+                  self.h, self.w = h, w
+                  self.buf = [[" "] * w for _ in range(h)]
+              def getmaxyx(self): return (self.h, self.w)
+              def erase(self): self.buf = [[" "] * self.w for _ in range(self.h)]
+              def refresh(self): pass
+              def addstr(self, y, x, text, attr=0):
+                  assert 0 <= y < self.h and 0 <= x < self.w
+                  for i, ch in enumerate(str(text)):
+                      assert x + i < self.w, f"overflow y={y} x={x+i} w={self.w}"
+                      self.buf[y][x + i] = ch
+
+          ctrl = vl.VoiceController()
+          ctrl.dsp.stop()
+          ctrl._stop_poll.set()
+          for h, w in [(20, 70), (24, 80), (30, 100), (34, 120), (40, 150), (48, 180)]:
+              for ov in (None, "help", "calls", "bt"):
+                  ctrl.overlay = ov
+                  scr = FakeScr(h, w)
+                  vl.draw_ui(scr, ctrl)
+          print("All multi-size & overlay smoke tests passed!")
+          PY
